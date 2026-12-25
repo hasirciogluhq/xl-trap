@@ -1,0 +1,97 @@
+// The report of a fault as text. It is safe where the fault happened: it allocates nothing, takes no lock and calls nothing but
+// `sink`.
+from "fault" import Fault, Kind, Access, kindName, messageOf, registerName, REGISTER_COUNT
+from "text" import Sink, Writer, put, putByte, putPlain, putNumber, putHex, flush
+from "backtrace" import Place, placeOf
+
+/// Writes what happened, the call chain and, with `registers`, the registers.
+///
+///     fatal: access violation: write to 0x10
+///       at 0x0000000000401a2c, thread 4242, SIGSEGV (code 0xb, detail 0x1)
+///       0  0x0000000000401a2c  main.store (src/main.xl:12)
+export fn writeReport(f: *Fault, sink: Sink, registers: bool) {
+    local w = Writer { sink: sink, used: 0, buffer: [0; 256] }
+    put(&w, "\nfatal: ")
+    put(&w, kindName(f.kind))
+    if f.kind == Kind.Panic {
+        put(&w, ": ")
+        putPlain(&w, messageOf(f))
+    } else if f.hasAddress {
+        put(&w, f.access == Access.Read ? ": read of " : f.access == Access.Write ? ": write to "
+            : f.access == Access.Execute ? ": jump to " : ": address ")
+        putHex(&w, f.address, 1)
+    }
+    put(&w, "\n  ")
+    if f.pc != 0 {
+        put(&w, "at ")
+        putHex(&w, f.pc, sizeOf(usize) * 2)
+        put(&w, ", ")
+    }
+    if f.fromUser { put(&w, "from user space, ") }
+#if os == "none"
+    put(&w, "task ")
+#else
+    put(&w, "thread ")
+#endif
+    putNumber(&w, f.task)
+    if f.kind != Kind.Panic {
+        put(&w, ", code ")
+        putHex(&w, f.code, 1)
+        put(&w, ", detail ")
+        putHex(&w, f.detail, 1)
+    }
+    putByte(&w, b'\n')
+    local i: usize = 0
+    while i < f.frameCount {
+        putFrame(&w, i, f.frames[i], i == 0 && f.pc != 0)
+        // A runaway recursion is one line and a count.
+        local same = i + 1
+        while same < f.frameCount && f.frames[same] == f.frames[i] { same += 1 }
+        if same - i > 2 {
+            put(&w, "      the same ")
+            putNumber(&w, same - i - 1)
+            put(&w, same == f.frames.len ? " times more, then not followed\n" : " times more\n")
+            i = same
+        } else {
+            i += 1
+        }
+    }
+    if registers && f.kind != Kind.Panic { putRegisters(&w, f) }
+    flush(&w)
+}
+
+fn putFrame(w: *Writer, i: usize, at: usize, exact: bool) {
+    local place = Place { function: "", file: "", line: 0, inlined: false }
+    local depth: usize = 0
+    while depth == 0 || placeOf(exact ? at : at - 1, depth, &place) {
+        local known = depth != 0 || placeOf(exact ? at : at - 1, 0, &place)
+        put(w, i < 10 ? "   " : "  ")
+        putNumber(w, i)
+        put(w, "  ")
+        putHex(w, at, sizeOf(usize) * 2)
+        put(w, "  ")
+        put(w, known ? place.function : "?")
+        if known && place.line != 0 {
+            put(w, " (")
+            put(w, place.file)
+            putByte(w, b':')
+            putNumber(w, place.line as usize)
+            put(w, place.inlined ? ", inlined)" : ")")
+        }
+        putByte(w, b'\n')
+        if !known { return }
+        depth += 1
+    }
+}
+
+fn putRegisters(w: *Writer, f: *Fault) {
+    for i in 0..REGISTER_COUNT {
+        local name = registerName(i)
+        put(w, i % 4 == 0 ? "\n  " : "  ")
+        for k in name.len..3 as usize { putByte(w, b' ') }
+        put(w, name)
+        putByte(w, b' ')
+        putHex(w, f.registers.values[i], sizeOf(usize) * 2)
+    }
+    putByte(w, b'\n')
+}

@@ -1,0 +1,146 @@
+// xl-trap: catching what would end the program: memory access violations, division by zero, stack overflow, illegal instructions and
+// panics.
+//
+//   install, uninstall         the handlers of the process: a report on stderr, or a handler of the program
+//   guard                      run code whose fault comes back as a value
+//   enterThread, leaveThread   stack overflow on other threads
+//   core/                      the fault, the call chain, the report; shared with `xl-trap/kernel`, which a kernel imports by itself
+from "std" import Option, panic, setPanicHook, forgetTries
+from "core/fault" import Fault, Kind, Access, REGISTER_SP, setMessage, clearFault, noFault
+from "core/guard" import enter, guardOf, leave
+from "core/policy" import Action, Handler, Policy, setPolicy, begin, decide, chainFrom
+from "core/text" import Sink
+#if os == "windows"
+from "system/windows" import install as systemUp, uninstall as systemDown, threadUp, threadDown, currentThread, afterHit, writeError, finish, walkSystem
+#else
+from "system/signal" import install as systemUp, uninstall as systemDown, threadUp, threadDown, currentThread, afterHit, writeError, finish, walkSystem
+#endif
+
+export { Fault, Kind, Access, Registers, kindName, messageOf, registerName, REGISTER_COUNT, REGISTER_PC, REGISTER_SP, REGISTER_FP } from "core/fault"
+export { Action, Handler } from "core/policy"
+export { Sink, Writer, put, putNumber, putHex, putByte, flush } from "core/text"
+export { Place, placeOf } from "core/backtrace"
+export { writeReport } from "core/report"
+
+export struct Options {
+    /// Asked about every fault no guard caught, on the stack of the handler: it must not allocate, take a lock or print with std.
+    /// nil reports every fault.
+    onFault: Handler
+    /// Where the report goes.
+    sink: Sink
+    /// Whether the report has the registers.
+    registers: bool
+}
+
+global userHandler: Handler = nil
+global installed: u32 = 0
+
+/// Reports on stderr, with the registers.
+export fn defaultOptions() -> Options {
+    return Options { onFault: nil, sink: writeError, registers: true }
+}
+
+fn callUser(f: *Fault) -> Action {
+    try { return userHandler(f) } catch { }
+    return Action.Report
+}
+
+/// Handles the faults of the whole process from now on, and the calling thread's stack overflows. Handlers that were there before get
+/// a fault after this one. False when the system refuses.
+export fn installWith(options: Options) -> bool {
+    userHandler = options.onFault
+    local p = Policy { handler: nil, sink: options.sink, registers: options.registers, walk: walkSystem }
+    if options.onFault != nil { p.handler = callUser }
+    setPolicy(&p)
+    return up()
+}
+
+export fn install() -> bool { return installWith(defaultOptions()) }
+
+fn up() -> bool {
+    if __builtin_atomicXchg(&installed, 1, MemoryOrder.acqRel) != 0 { return true }
+    if !systemUp() {
+        installed = 0
+        return false
+    }
+    setPanicHook(onPanic)
+    threadUp()
+    return true
+}
+
+export fn uninstall() {
+    if __builtin_atomicXchg(&installed, 0, MemoryOrder.acqRel) == 0 { return }
+    setPanicHook(nil)
+    systemDown()
+}
+
+/// The code of one guard and what became of it.
+struct Job<F> {
+    body: *F
+    fault: *Fault
+    panicked: bool
+}
+
+fn runJob<F>(p: *void) {
+    local job = p as *Job<F>
+    try {
+        local body = *job.body
+        body()
+    } catch e {
+        clearFault(job.fault)
+        job.fault.kind = Kind.Panic
+        setMessage(job.fault, e)
+        job.panicked = true
+    }
+}
+
+/// Runs `body`. A fault or a panic in it ends it and is the result; `None` means it came to its end.
+/// @contract after a fault (not after a panic) the calls in progress are gone without their `defer` statements and destructors: memory
+/// @contract and locks they held stay taken, and what they were changing is half changed. Go on only when `body` shares nothing with
+/// @contract the rest of the program that this could break.
+export fn guard<F>(body: F) -> Option<Fault> {
+    if installed == 0 { up() }
+    local stack = threadUp()
+    local own = body
+    local fault = noFault()
+    local job = Job<F> { body: &own, fault: &fault, panicked: false }
+    local task = currentThread()
+    local ok = enter(task, runJob<F>, &job as *void, &fault)
+    if !ok {
+        forgetTries(fault.registers.values[REGISTER_SP], &job as usize)
+        afterHit(&fault)
+    }
+    threadDown(stack)
+    if ok && !job.panicked { return Option.None }
+    fault.task = task
+    return Option.Some(fault)
+}
+
+/// Prepares the calling thread for stack overflows, which need a stack of their own to be handled on. Call it first on every thread;
+/// `install` does it for its own thread, and a guard on a thread without one makes one for itself each time. Give the result to
+/// `leaveThread` before the thread ends.
+export fn enterThread() -> usize { return threadUp() }
+
+export fn leaveThread(token: usize) { threadDown(token) }
+
+/// What std calls for a panic without a `try`.
+fn onPanic(message: *u8) {
+    local fp: usize = 0
+#if arch == "x86_64"
+    __builtin_asm("mov {0}, rbp", out(reg) fp)
+#else
+    __builtin_asm("mov {0}, x29", out(reg) fp)
+#endif
+    local task = currentThread()
+    local f = begin(task)
+    if f == nil {
+        local inner = guardOf(task)      // a panic in the program's handler
+        if inner != nil { leave(inner) }
+        return
+    }
+    f.kind = Kind.Panic
+    setMessage(f, message)
+    chainFrom(f, *(fp as *usize))       // past the frames of this function and of std's `panic`
+    decide(f)
+    finish(134)
+}

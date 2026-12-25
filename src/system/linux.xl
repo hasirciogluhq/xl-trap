@@ -1,0 +1,175 @@
+// Linux: signals. The kernel stops the thread that faulted, saves its registers in a ucontext_t on the alternate stack and calls the
+// handler; what the handler writes into the ucontext_t is what the thread goes on with.
+//
+// Everything is a raw system call, so it works with and without a C library.
+// @spec https://man7.org/linux/man-pages/man2/sigaction.2.html
+// @spec https://man7.org/linux/man-pages/man2/sigaltstack.2.html
+// @spec https://github.com/torvalds/linux/blob/master/arch/x86/include/uapi/asm/sigcontext.h
+// @spec https://github.com/torvalds/linux/blob/master/arch/arm64/include/uapi/asm/sigcontext.h
+from "../core/fault" import Fault, Access, REGISTER_SP, REGISTER_PC
+from "signal" import onSignal, SIGNAL_COUNT, SIGNALS
+
+#if arch == "x86_64"
+define SYS_RT_SIGACTION = 13
+define SYS_GETPID = 39
+define SYS_GETTID = 186
+define SYS_TGKILL = 234
+define SYS_SIGALTSTACK = 131
+define SYS_WRITE = 1
+#elif arch == "aarch64"
+define SYS_RT_SIGACTION = 134
+define SYS_GETPID = 172
+define SYS_GETTID = 178
+define SYS_TGKILL = 131
+define SYS_SIGALTSTACK = 132
+define SYS_WRITE = 64
+#else
+#error "xl-trap supports Linux on x86-64 and arm64"
+#endif
+
+define SA_SIGINFO = 4
+define SA_RESTORER = 0x04000000
+define SA_ONSTACK = 0x08000000
+define SA_NODEFER = 0x40000000
+
+export const SIGILL: i32 = 4
+export const SIGTRAP: i32 = 5
+export const SIGABRT: i32 = 6
+export const SIGBUS: i32 = 7
+export const SIGFPE: i32 = 8
+export const SIGSEGV: i32 = 11
+export const SIGSYS: i32 = 31
+
+/// The kernel's own struct sigaction.
+@repr(c) struct Action {
+    handler: usize
+    flags: usize
+    restorer: usize
+    mask: u64
+}
+
+@repr(c) struct AltStack {
+    sp: usize
+    flags: i32
+    size: usize
+}
+
+global before: [Action; 8]
+
+/// Ends a handler: rt_sigreturn(2). arm64 takes the one of the vDSO.
+@naked fn restorer() {
+#if arch == "x86_64"
+    __builtin_asm("mov eax, 15\nsyscall")
+#else
+    __builtin_asm("mov x8, #139\nsvc #0")
+#endif
+}
+
+/// The kernel calls it with the C convention, which is xlang's for whole numbers and pointers on both CPUs.
+fn entry(signal: i32, info: usize, context: usize) {
+    onSignal(signal, info, context)
+}
+
+export fn takeSignals() -> bool {
+    local act = Action { handler: entry as usize, flags: SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTORER, restorer: restorer as usize, mask: 0 }
+    for i in 0..SIGNAL_COUNT {
+        if syscall(SYS_RT_SIGACTION, SIGNALS[i], &act, &before[i], 8) < 0 {
+            for k in 0..i { giveBack(k) }
+            return false
+        }
+    }
+    return true
+}
+
+/// Puts the handler that was there before `takeSignals` back.
+export fn giveBack(i: usize) {
+    syscall(SYS_RT_SIGACTION, SIGNALS[i], &before[i], 0 as usize, 8)
+}
+
+/// Whether the thread has an alternate stack.
+export fn hasAltStack() -> bool {
+    local now = AltStack { sp: 0, flags: 0, size: 0 }
+    return syscall(SYS_SIGALTSTACK, 0 as usize, &now) == 0 && (now.flags & 2) == 0
+}
+
+/// Gives the thread the alternate stack at `sp`, none when `sp` is 0.
+export fn setAltStack(sp: usize, size: usize) -> bool {
+    local new_ = AltStack { sp: sp, flags: sp == 0 ? 2 : 0, size: size }
+    return syscall(SYS_SIGALTSTACK, &new_, 0 as usize) == 0
+}
+
+export fn threadOf() -> usize { return syscall(SYS_GETTID) as usize }
+
+/// Sends `signal` to the calling thread.
+export fn raise(signal: i32) {
+    syscall(SYS_TGKILL, syscall(SYS_GETPID), syscall(SYS_GETTID), signal)
+}
+
+fn word(at: usize) -> usize { return *(at as *usize) }
+
+export fn codeOf(info: usize) -> i32 { return *((info + 8) as *i32) }
+
+export fn addressOf(info: usize) -> usize { return word(info + 16) }
+
+// Where the kernel keeps the registers, in the order of `registerName`, as offsets into ucontext_t.
+#if arch == "x86_64"
+const AT: [usize; 18] = [144, 128, 152, 136, 112, 104, 120, 160, 40, 48, 56, 64, 72, 80, 88, 96, 168, 176]
+define TRAP_ERROR = 192
+define TRAP_NUMBER = 200
+define TRAP_ADDRESS = 216
+#else
+define FAR = 176
+define X0 = 184
+define RECORDS = 464
+#endif
+
+fn placeOfRegister(context: usize, i: usize) -> *usize {
+#if arch == "x86_64"
+    return (context + AT[i]) as *usize
+#else
+    return (context + X0 + i * 8) as *usize
+#endif
+}
+
+export fn loadRegisters(context: usize, f: *Fault) {
+    for i in 0..f.registers.values.len { f.registers.values[i] = *placeOfRegister(context, i) }
+}
+
+export fn storeRegisters(context: usize, f: *Fault) {
+    for i in 0..f.registers.values.len { *placeOfRegister(context, i) = f.registers.values[i] }
+}
+
+/// Makes the thread go on at `pc` with the stack `sp`.
+export fn redirect(context: usize, pc: usize, sp: usize) {
+    *placeOfRegister(context, REGISTER_PC) = pc
+    *placeOfRegister(context, REGISTER_SP) = sp
+#if arch == "x86_64"
+    *placeOfRegister(context, 17) &= ~(0x10500 as usize)      // no single step, strings upwards, no resume flag
+#endif
+}
+
+/// What a memory fault was doing.
+export fn accessOf(context: usize) -> Access {
+#if arch == "x86_64"
+    if word(context + TRAP_NUMBER) != 14 { return Access.Unknown }     // not a page fault
+    local error = word(context + TRAP_ERROR)
+    return (error & 16) != 0 ? Access.Execute : (error & 2) != 0 ? Access.Write : Access.Read
+#else
+    // The records after the registers: { magic: u32, size: u32, ... }; the one of ESR_EL1 has its value next.
+    local at = context + RECORDS
+    for i in 0..16 {
+        local magic = *(at as *u32)
+        local size = *((at + 4) as *u32) as usize
+        if magic == 0 || size == 0 { break }
+        if magic == 0x45535201 {
+            local esr = word(at + 8)
+            local class_ = esr >> 26
+            if class_ == 0x20 || class_ == 0x21 { return Access.Execute }
+            if class_ == 0x24 || class_ == 0x25 { return (esr & 0x40) != 0 ? Access.Write : Access.Read }
+            return Access.Unknown
+        }
+        at += size
+    }
+    return Access.Unknown
+#endif
+}
