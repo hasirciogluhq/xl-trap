@@ -1,0 +1,4 @@
+42
+caught: access violation
+-1
+caught: panic: array index out of bounds

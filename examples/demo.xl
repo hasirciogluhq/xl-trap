@@ -1,0 +1,36 @@
+// A guard turns a crash into a value; everything else ends the program with a report on stderr.
+from "std" import println, Option
+import * as trap from "github.com/hasirciogluhq/xl-trap"
+
+struct Config { size: i32 }
+
+/// Trusts its argument.
+fn sizeIn(c: *Config) -> i32 { return c.size }
+
+/// The size, or -1 when the address is bad.
+fn readSize(c: *Config) -> i32 {
+    local size = 0
+    switch trap.guard(|| { size = sizeIn(c) }) {
+        case Option.Some(f) {
+            println("caught: {}", trap.kindName(f.kind))
+            return -1
+        }
+        case Option.None { return size }
+    }
+}
+
+@entry fn main() -> i32 {
+    trap.install()
+
+    local config = Config { size: 42 }
+    println("{}", readSize(&config))
+    println("{}", readSize(nil))
+
+    local numbers: [i32; 3] = [1, 2, 3]
+    local at = 7
+    switch trap.guard(|| { println("{}", numbers[at]) }) {
+        case Option.Some(f) { println("caught: {}: {}", trap.kindName(f.kind), trap.messageOf(&f)) }
+        case Option.None { }
+    }
+    return 0
+}
