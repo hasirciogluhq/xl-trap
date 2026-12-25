@@ -1,0 +1,100 @@
+// arm64: the synchronous exceptions taken at EL1.
+//
+// The entry must not trust the stack: after an overflow there is none. It asks the MMU whether a page below the stack pointer can be
+// written (`at s1e1w`) and otherwise goes to a stack of its own. To have a register free for that it keeps x0 in TPIDRRO_EL0; a kernel
+// that gives that register to its programs writes it again before it returns to one.
+//
+// @spec https://developer.arm.com/documentation/ddi0487/latest (D1.3 exceptions, D24.2.40 ESR_EL1)
+from "../core/fault" import Fault, Kind, Access, isStack, REGISTER_SP, REGISTER_PC
+from "../core/guard" import guardOf, hit, landingOf
+from "../core/policy" import Action, begin, end, decide
+from "state" import taskOf, stop
+
+@align(16) struct Stack { bytes: [u8; 16384] }
+
+global emergency: Stack
+
+/// The entry for a synchronous exception, from EL1 on its own stack pointer or from EL0.
+@naked export fn syncEntry() {
+    __builtin_asm("msr S3_3_C13_C0_3, x0\nmov x0, sp\nsub x0, x0, #4080\nat s1e1w, x0\nisb\nmrs x0, par_el1\nlsl x0, x0, #63\ncbnz x0, 1f\nmrs x0, S3_3_C13_C0_3\nsub sp, sp, #288\nstp x0, x1, [sp]\nstp x2, x3, [sp, #16]\nadd x0, sp, #288\nstr x0, [sp, #248]\nb {0}\n1:\nb {1}", in(sym) save, in(sym) overflow)
+}
+
+/// The same on the emergency stack. x16 and x17 are lost: the report shows other values, and only a guard can go on.
+@naked fn overflow() {
+    __builtin_asm("adrp x17, {0}\nadd x17, x17, :lo12:{0}\nmov x16, #16096\nadd x17, x17, x16\nmov x16, sp\nmov sp, x17\nmrs x0, S3_3_C13_C0_3", in(sym) emergency)
+    __builtin_asm("stp x0, x1, [sp]\nstp x2, x3, [sp, #16]\nstr x16, [sp, #248]\nb {0}", in(sym) save)
+}
+
+/// x0 to x3 and sp are in the frame already.
+@naked fn save() {
+    __builtin_asm("stp x4, x5, [sp, #32]\nstp x6, x7, [sp, #48]\nstp x8, x9, [sp, #64]\nstp x10, x11, [sp, #80]\nstp x12, x13, [sp, #96]\nstp x14, x15, [sp, #112]\nstp x16, x17, [sp, #128]")
+    __builtin_asm("stp x18, x19, [sp, #144]\nstp x20, x21, [sp, #160]\nstp x22, x23, [sp, #176]\nstp x24, x25, [sp, #192]\nstp x26, x27, [sp, #208]\nstp x28, x29, [sp, #224]\nstr x30, [sp, #240]")
+    __builtin_asm("mrs x0, elr_el1\nmrs x1, spsr_el1\nstp x0, x1, [sp, #256]\nmov x0, sp\nbl {0}", in(sym) onSync)
+    __builtin_asm("ldp x0, x1, [sp, #256]\nmsr elr_el1, x0\nmsr spsr_el1, x1\nldp x0, x1, [sp]\nmsr S3_3_C13_C0_3, x0")
+    __builtin_asm("ldp x2, x3, [sp, #16]\nldp x4, x5, [sp, #32]\nldp x6, x7, [sp, #48]\nldp x8, x9, [sp, #64]\nldp x10, x11, [sp, #80]\nldp x12, x13, [sp, #96]\nldp x14, x15, [sp, #112]\nldp x16, x17, [sp, #128]")
+    __builtin_asm("ldp x18, x19, [sp, #144]\nldp x20, x21, [sp, #160]\nldp x22, x23, [sp, #176]\nldp x24, x25, [sp, #192]\nldp x26, x27, [sp, #208]\nldp x28, x29, [sp, #224]\nldr x30, [sp, #240]")
+    __builtin_asm("ldr x0, [sp, #248]\nmov sp, x0\nmrs x0, S3_3_C13_C0_3\neret")
+}
+
+@naked fn halted() { __builtin_asm("1:\nwfi\nb 1b") }
+
+// 16 entries of 128 bytes: from EL1 on SP_EL0, from EL1 on SP_EL1, from EL0 in 64 and in 32 bits; each time a synchronous exception,
+// an interrupt, a fast interrupt and an error of the system.
+@naked @align(2048) fn vectors() {
+    __builtin_asm("b {0}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 512", in(sym) halted)
+    __builtin_asm("b {1}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 1024", in(sym) halted, in(sym) syncEntry)
+    __builtin_asm("b {1}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 512", in(sym) halted, in(sym) syncEntry)
+    __builtin_asm("b {1}\n.balign 128\nb {0}\n.balign 128\nb {0}\n.balign 128\nb {0}", in(sym) halted, in(sym) syncEntry)
+}
+
+/// The frame of an entry is an array in the order of `registerName`: x0 to x30, sp, pc, the flags.
+fn fill(f: *Fault, at: *usize) {
+    local esr: usize = 0
+    local far: usize = 0
+    __builtin_asm("mrs {0}, esr_el1\nmrs {1}, far_el1", out(reg) esr, out(reg) far)
+    for i in 0..f.registers.values.len { f.registers.values[i] = at[i] }
+    f.pc = at[REGISTER_PC]
+    f.code = esr
+    local class_ = (esr >> 26) & 63
+    f.fromUser = (at[33] & 15) == 0
+    switch class_ {
+        case 0x20, 0x21, 0x24, 0x25 {
+            local data = class_ >= 0x24
+            f.kind = (esr & 63) == 0x21 ? Kind.Misaligned : (esr & 63) == 0x10 ? Kind.BusError : Kind.AccessViolation
+            f.access = !data ? Access.Execute : (esr & 0x40) != 0 ? Access.Write : Access.Read
+            f.address = far
+            f.hasAddress = (esr & 0x400) == 0        // FnV: FAR_EL1 is not valid
+            if data && f.hasAddress && f.kind == Kind.AccessViolation && isStack(f) { f.kind = Kind.StackOverflow }
+        }
+        case 0x00, 0x0e, 0x18 { f.kind = Kind.IllegalInstruction }
+        case 0x22, 0x26 { f.kind = Kind.Misaligned }
+        case 0x2c { f.kind = Kind.FloatingPoint }
+        case 0x3c { f.kind = Kind.Breakpoint }
+        default { f.kind = Kind.Unknown }
+    }
+}
+
+fn onSync(at: *usize) {
+    local task = taskOf()
+    local g = (at[33] & 15) != 0 ? guardOf(task) : nil
+    if g != nil {
+        g.fault.task = task
+        fill(g.fault, at)
+        hit(g)
+        at[REGISTER_PC] = landingOf()
+        at[REGISTER_SP] = g.sp
+        return
+    }
+    local f = begin(task)
+    if f == nil { stop() }
+    fill(f, at)
+    if decide(f) != Action.Resume { stop() }
+    for i in 0..f.registers.values.len { at[i] = f.registers.values[i] }
+    end()
+}
+
+export fn up(ownVectors: bool) {
+    if !ownVectors { return }
+    local at = vectors as usize
+    __builtin_asm("msr vbar_el1, {0}\nisb", in(reg) at)
+}

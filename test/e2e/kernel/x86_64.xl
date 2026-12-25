@@ -1,0 +1,97 @@
+// The test of checks.xl as an x86-64 kernel: boot, serial port, a stack with nothing below it. QEMU ends with 33 when all passed.
+//
+//   qemu-system-x86_64 -kernel kernel -display none -serial stdio -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=4
+from "checks" import run
+from "github.com/hasirciogluhq/xl-trap/kernel" import panicked
+
+/// The ELF note that names the 32-bit entry of a PVH kernel (XEN_ELFNOTE_PHYS32_ENTRY, 18).
+/// Packed, as a note is aligned to 4 and the pointer in it is not.
+/// @spec https://xenbits.xen.org/docs/unstable/misc/pvh.html
+@packed struct PvhNote {
+    nameSize: u32
+    descSize: u32
+    kind: u32
+    name: [u8; 4]
+    entry: fn() -> void
+}
+
+@section(".note.pvh") const pvhNote: PvhNote = PvhNote { nameSize: 4, descSize: 8, kind: 18, name: [b'X', b'e', b'n', 0], entry: start }
+
+@align(4096) struct Page { entries: [u64; 512] }
+@align(16) struct Stack { bytes: [u8; 65536] }
+
+global pml4: Page
+global pdpt: Page
+global directory: Page
+global stack: Stack
+
+// null, 64-bit code (0x08), data (0x10)
+const gdt: [u64; 3] = [0, 0x00af9a000000ffff, 0x00cf92000000ffff]
+
+@entry @naked fn start() {
+    __builtin_asm(".code32\ncli\ncld\nmov esp, {0}\nadd esp, 65536", in(sym) stack)
+    // The first entry of the two upper tables, then 512 pages of 2 MiB.
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pml4, in(sym) pdpt)
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pdpt, in(sym) directory)
+    __builtin_asm(".code32\nmov edi, {0}\nmov eax, 0x83\nmov ecx, 512\n1:\nmov [edi], eax\nadd eax, 0x200000\nadd edi, 8\nsub ecx, 1\njnz 1b",
+                  in(sym) directory)
+    // CR4.PAE and the SSE bits, EFER.LME, then CR0.PG (and CR0.MP).
+    __builtin_asm(".code32\nmov eax, {0}\nmov cr3, eax\nmov eax, cr4\nor eax, 0x620\nmov cr4, eax", in(sym) pml4)
+    __builtin_asm(".code32\nmov ecx, 0xc0000080\nrdmsr\nor eax, 0x100\nwrmsr")
+    __builtin_asm(".code32\nmov eax, cr0\nor eax, 0x80000002\nmov cr0, eax")
+    __builtin_asm(".code32\nsub esp, 8\nmov word ptr [esp], 23\nmov eax, {0}\nmov [esp + 2], eax\nlgdt [esp]", in(sym) gdt)
+    __builtin_asm(".code32\nmov eax, {0}\npush 8\npush eax\nretf", in(sym) start64)
+}
+
+@naked fn start64() {
+    __builtin_asm("mov eax, 16\nmov ds, eax\nmov es, eax\nmov ss, eax\nlea rsp, [rip + {0}]\nadd rsp, 65536\nxor ebp, ebp", in(sym) stack)
+    __builtin_asm("call {0}\n1:\nhlt\njmp 1b", in(sym) kernelMain)
+}
+
+fn outb(port: u16, value: u8) {
+    __builtin_asm("out dx, al", in("rdx") port as u64, in("rax") value as u64)
+}
+
+fn inb(port: u16) -> u8 {
+    local v: u64 = 0
+    __builtin_asm("in al, dx", in("rdx") port as u64, inout("rax") v)
+    return v as u8
+}
+
+fn put(c: u8) {
+    while (inb(0x3fd) & 0x20) == 0 { }
+    outb(0x3f8, c)
+}
+
+fn print(s: str) {
+    for c in s { put(c) }
+}
+
+/// Ends the machine: QEMU exits with `code * 2 + 1`.
+fn exit(code: u8) {
+    outb(0xf4, code)
+    while true { __builtin_asm("cli\nhlt") }
+}
+
+fn sink(p: *u8, n: usize) { for i in 0..n { put(p[i]) } }
+
+fn passed() { exit(16) }
+
+/// Calls `body` on the stack that ends at `top`.
+@naked fn callOn(top: usize, body: fn()) {
+    __builtin_asm("push rbp\nmov rbp, rsp\nmov rsp, rdi\ncall rsi\nmov rsp, rbp\npop rbp\nret")
+}
+
+fn onSmallStack(body: fn()) { callOn(0x4210000, body) }
+
+fn kernelMain() {
+    // Nothing is at 64 MiB, and the small stack is right above.
+    directory.entries[32] = 0
+    __builtin_asm("mov rax, cr3\nmov cr3, rax", clobber("rax"))
+    run(sink, passed, onSmallStack, 0x4000010)
+}
+
+register(panic) fn onPanic(message: *u8) -> never {
+    panicked(message)
+    while true { }
+}

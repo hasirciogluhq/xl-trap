@@ -1,0 +1,107 @@
+// xl-trap in a kernel: the CPU's own exceptions instead of an OS. It imports no stdlib, allocates nothing and is told everything it
+// needs: where text goes, which task runs, how to stop.
+//
+//   x86_64    vectors of the interrupt descriptor table, and a stack of its own for the double fault
+//   aarch64   the synchronous exception at EL1
+from "../core/fault" import Fault, Kind, noFault, setMessage, clearFault
+from "../core/guard" import enter, guardOf, leave
+from "../core/policy" import Handler, Policy, setPolicy, begin, decide, chainFrom
+from "../core/text" import Sink
+from "../core/backtrace" import walk
+from "state" import setState, taskOf, stop
+#if arch == "x86_64"
+from "x86_64" import up
+#elif arch == "aarch64"
+from "aarch64" import up
+export { syncEntry } from "aarch64"
+#else
+#error "xl-trap/kernel supports x86-64 and arm64"
+#endif
+
+export { Fault, Kind, Access, Registers, kindName, messageOf, registerName, noFault, REGISTER_COUNT, REGISTER_PC, REGISTER_SP, REGISTER_FP } from "../core/fault"
+export { Action, Handler } from "../core/policy"
+export { Sink, Writer, put, putNumber, putHex, putByte, flush } from "../core/text"
+export { Place, placeOf } from "../core/backtrace"
+export { writeReport } from "../core/report"
+
+export struct Options {
+    /// Asked about every fault no guard caught, with the interrupts off. A kernel that pages on demand or runs programs answers their
+    /// faults here with `Action.Resume`. nil reports every fault and stops.
+    onFault: Handler
+    /// Where the report goes: a serial port, a screen.
+    sink: Sink
+    /// Whether the report has the registers.
+    registers: bool
+    /// A number for the task that runs on this CPU, never the same for two at a time. nil: there is one task.
+    task: fn() -> usize
+    /// Stops the machine after a report. nil halts this CPU.
+    halt: fn()
+    /// x86-64: the entry of the interrupt stack table the double fault uses when the kernel has a task state segment of its own.
+    doubleFaultStack: u8
+    /// arm64: whether to load a vector table that has only `syncEntry`. A kernel with interrupts has its own and branches from its
+    /// synchronous entries to `syncEntry`.
+    ownVectors: bool
+}
+
+export fn defaultOptions(sink: Sink) -> Options {
+    return Options { onFault: nil, sink: sink, registers: true, task: nil, halt: nil, doubleFaultStack: 0, ownVectors: true }
+}
+
+/// Handles the faults of this CPU from now on. On x86-64 a kernel sets up its interrupt table before, and this takes the vectors of the
+/// faults in it.
+export fn install(options: *Options) {
+    local p = Policy { handler: options.onFault, sink: options.sink, registers: options.registers, walk: walk }
+    setPolicy(&p)
+    setState(options.task, options.halt)
+#if arch == "x86_64"
+    up(options.doubleFaultStack)
+#else
+    up(options.ownVectors)
+#endif
+}
+
+struct Job<F> { body: *F }
+
+fn runJob<F>(p: *void) {
+    local job = p as *Job<F>
+    local body = *job.body
+    body()
+}
+
+/// Runs `body`. The result says which fault or panic ended it; its kind is `Kind.None` when `body` came to its end.
+/// @contract the calls in progress are gone without their `defer` statements and destructors, after a panic too: locks they held stay
+/// @contract taken.
+export fn guard<F>(body: F) -> Fault {
+    local own = body
+    local fault = noFault()
+    local job = Job<F> { body: &own }
+    enter(taskOf(), runJob<F>, &job as *void, &fault)
+    return fault
+}
+
+/// What the kernel's registered `panic` calls: ends the innermost guard of the task, or writes the report and stops.
+export fn panicked(message: *u8) {
+    local fp: usize = 0
+#if arch == "x86_64"
+    __builtin_asm("mov {0}, rbp", out(reg) fp)
+#else
+    __builtin_asm("mov {0}, x29", out(reg) fp)
+#endif
+    local task = taskOf()
+    local g = guardOf(task)
+    if g != nil {
+        clearFault(g.fault)
+        g.fault.kind = Kind.Panic
+        g.fault.task = task
+        setMessage(g.fault, message)
+        leave(g)
+    }
+    local f = begin(task)
+    if f != nil {
+        f.kind = Kind.Panic
+        setMessage(f, message)
+        chainFrom(f, *(fp as *usize))
+        decide(f)
+    }
+    stop()
+}
