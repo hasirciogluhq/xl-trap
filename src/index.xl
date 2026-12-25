@@ -16,6 +16,13 @@ from "system/windows" import install as systemUp, uninstall as systemDown, threa
 from "system/signal" import install as systemUp, uninstall as systemDown, threadUp, threadDown, currentThread, afterHit, writeError, finish, walkSystem
 #endif
 
+#if test
+from "std" import Vec, Thread, threadStart, threadJoin
+from "std/testing" import assert
+from "core/backtrace" import Place, placeOf
+from "core/fault" import messageOf, REGISTER_PC
+#endif
+
 export { Fault, Kind, Access, Registers, kindName, messageOf, registerName, REGISTER_COUNT, REGISTER_PC, REGISTER_SP, REGISTER_FP } from "core/fault"
 export { Action, Handler } from "core/policy"
 export { Sink, Writer, put, putNumber, putHex, putByte, flush } from "core/text"
@@ -144,3 +151,147 @@ fn onPanic(message: *u8) {
     decide(f)
     finish(134)
 }
+
+#if test
+// Faults and panics inside a guard come back as values, on the first thread and on others, and leave the program able to go on.
+
+fn store(p: *i32) { *p = 7 }
+
+fn forever(n: i32) -> i32 {
+    local a: [i32; 100] = [n; 100]
+    return forever(n + 1) + a[(n % 100) as usize]
+}
+
+/// What became of a guard: `None` when nothing failed.
+fn kindOf(r: Option<Fault>) -> Kind {
+    switch r {
+        case Option.Some(f) { return f.kind }
+        case Option.None { return Kind.None }
+    }
+}
+
+@test fn goesThrough() {
+    local n = 0
+    assert!(kindOf(guard(|| { n = 5 })) == Kind.None)
+    assert!(n == 5)
+}
+
+@test fn describes() {
+    switch guard(|| { store(24 as *i32) }) {
+        case Option.Some(f) {
+            assert!(f.kind == Kind.AccessViolation)
+            assert!(f.hasAddress && f.address == 24)
+            assert!(f.access == Access.Write)
+            assert!(f.pc != 0 && f.pc == f.registers.values[REGISTER_PC])
+            local place = Place { function: "", file: "", line: 0, inlined: false }
+            assert!(placeOf(f.pc, 0, &place))
+            assert!(place.function.len >= 5 && place.function[place.function.len - 1] == b'e')
+            assert!(place.line != 0)
+        }
+        case Option.None { panic("no fault") }
+    }
+}
+
+@test fn catchesPanics() {
+    switch guard(|| { panic("no more tea") }) {
+        case Option.Some(f) {
+            assert!(f.kind == Kind.Panic)
+            assert!(messageOf(&f) == "no more tea")
+        }
+        case Option.None { panic("no fault") }
+    }
+}
+
+global dropped: i32 = 0
+
+fn panicsWithCleanup() {
+    defer { dropped += 1 }
+    panic("cleanup")
+}
+
+@test fn cleansUpAfterPanics() {
+    dropped = 0
+    guard(|| { panicsWithCleanup() })
+    assert!(dropped == 1)
+}
+
+@test fn survivesOverflows() {
+    for i in 0..5 { assert!(kindOf(guard(|| { forever(1) })) == Kind.StackOverflow) }
+}
+
+@test fn nests() {
+    local inner = Kind.None
+    local outer = kindOf(guard(|| {
+        inner = kindOf(guard(|| { store(nil) }))
+        panic("outer")
+    }))
+    assert!(inner == Kind.AccessViolation)
+    assert!(outer == Kind.Panic)
+}
+
+/// A `try` that a fault leaves behind must not be found by a later panic.
+@test fn forgetsTries() {
+    for i in 0..3 {
+        guard(|| {
+            try { store(nil) } catch { }
+        })
+        local caught = false
+        try { panic("later") } catch { caught = true }
+        assert!(caught)
+    }
+}
+
+/// The registers a call keeps, floating point too, are those from before the guard.
+@test fn keepsRegisters() {
+    local a: f64 = 1.5
+    local b: f64 = 2.25
+    local n: i64 = 1
+    for i in 0..50 {
+        a = a * 1.01 + b
+        n = n * 3 + 1
+        guard(|| { spoil(i) })
+        b = b + a * 0.5
+    }
+    local c: f64 = 1.5
+    local d: f64 = 2.25
+    local m: i64 = 1
+    for i in 0..50 {
+        c = c * 1.01 + d
+        m = m * 3 + 1
+        d = d + c * 0.5
+    }
+    assert!(a == c && b == d && n == m)
+}
+
+fn spoil(n: i32) {
+    local x: f64 = n as f64
+    local y: f64 = x * 3.5
+    local z: f64 = y - 1.25
+    for i in 0..10 {
+        x = x + y * z
+        y = y - z
+        z = z * 0.5 + x
+    }
+    store((x == y ? 16 : 32) as *i32)
+}
+
+global hits: [i32; 8] = [0; 8]
+
+fn worker(arg: *void) {
+    local me = arg as usize
+    for i in 0..200 {
+        local kind = kindOf(guard(|| { store((16 + me * 8) as *i32) }))
+        if kind == Kind.AccessViolation { hits[me] += 1 }
+    }
+    local token = enterThread()
+    if kindOf(guard(|| { forever(1) })) == Kind.StackOverflow { hits[me] += 1 }
+    leaveThread(token)
+}
+
+@test fn worksOnThreads() {
+    local threads = Vec<Thread>()
+    for i in 0..8 { threads.push(threadStart(worker, i as usize as *void)) }
+    for i in 0..8 as usize { threadJoin(*threads.get(i)) }
+    for i in 0..8 { assert!(hits[i] == 201) }
+}
+#endif
