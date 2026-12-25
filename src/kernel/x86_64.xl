@@ -1,0 +1,193 @@
+// x86-64: the exceptions of the CPU, taken through the interrupt descriptor table.
+//
+// @spec https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html (volume 3, chapters 6 and 7)
+from "../core/fault" import Fault, Kind, Access, isStack, REGISTER_SP, REGISTER_PC
+from "../core/guard" import guardOf, hit, landingOf
+from "../core/policy" import Action, begin, end, decide
+from "state" import taskOf, stop
+
+@repr(c) struct Gate { low: u16, selector: u16, flags: u16, middle: u16, high: u32, zero: u32 }
+@align(16) struct Stack { bytes: [u8; 16384] }
+
+global idt: [Gate; 256]
+global gdt: [u64; 64]
+global tss: [u32; 26]
+global doubleFaultStack: Stack
+
+/// What an entry leaves on the stack: the registers in the order of `registerName` (without rsp), then what the CPU pushed.
+@repr(c) struct Frame {
+    values: [usize; 16]
+    vector: usize
+    error: usize
+    rip: usize
+    cs: usize
+    flags: usize
+    rsp: usize
+    ss: usize
+}
+
+// One entry for each vector. The CPU pushes an error code for some; the others push a 0 in its place.
+@naked fn vector0() { __builtin_asm("push 0\npush 0\njmp {0}", in(sym) common) }
+@naked fn vector4() { __builtin_asm("push 0\npush 4\njmp {0}", in(sym) common) }
+@naked fn vector5() { __builtin_asm("push 0\npush 5\njmp {0}", in(sym) common) }
+@naked fn vector6() { __builtin_asm("push 0\npush 6\njmp {0}", in(sym) common) }
+@naked fn vector8() { __builtin_asm("push 8\njmp {0}", in(sym) common) }
+@naked fn vector10() { __builtin_asm("push 10\njmp {0}", in(sym) common) }
+@naked fn vector11() { __builtin_asm("push 11\njmp {0}", in(sym) common) }
+@naked fn vector12() { __builtin_asm("push 12\njmp {0}", in(sym) common) }
+@naked fn vector13() { __builtin_asm("push 13\njmp {0}", in(sym) common) }
+@naked fn vector14() { __builtin_asm("push 14\njmp {0}", in(sym) common) }
+@naked fn vector16() { __builtin_asm("push 0\npush 16\njmp {0}", in(sym) common) }
+@naked fn vector17() { __builtin_asm("push 17\njmp {0}", in(sym) common) }
+@naked fn vector18() { __builtin_asm("push 0\npush 18\njmp {0}", in(sym) common) }
+@naked fn vector19() { __builtin_asm("push 0\npush 19\njmp {0}", in(sym) common) }
+
+@naked fn common() {
+    __builtin_asm("push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\npush 0\npush rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax")
+    __builtin_asm("cld\nmov rdi, rsp\nmov rbp, rsp\nand rsp, -16\ncall {0}\nmov rsp, rbp", in(sym) onVector)
+    __builtin_asm("pop rax\npop rbx\npop rcx\npop rdx\npop rsi\npop rdi\npop rbp\nadd rsp, 8\npop r8\npop r9\npop r10\npop r11\npop r12\npop r13\npop r14\npop r15\nadd rsp, 16\niretq")
+}
+
+fn kindOf(vector: usize) -> Kind {
+    switch vector {
+        case 0 { return Kind.DivideByZero }
+        case 4 { return Kind.IntegerOverflow }
+        case 6 { return Kind.IllegalInstruction }
+        case 8 { return Kind.DoubleFault }
+        // Segment, stack and general protection: also an address that is none (not canonical).
+        case 5, 10, 11, 12, 13, 14 { return Kind.AccessViolation }
+        case 16, 19 { return Kind.FloatingPoint }
+        case 17 { return Kind.Misaligned }
+        case 18 { return Kind.MachineCheck }
+        default { return Kind.Unknown }
+    }
+}
+
+fn fill(f: *Fault, at: *Frame) {
+    f.kind = kindOf(at.vector)
+    f.code = at.vector
+    f.detail = at.error
+    for i in 0..16 { f.registers.values[i] = at.values[i] }
+    f.registers.values[REGISTER_SP] = at.rsp
+    f.registers.values[REGISTER_PC] = at.rip
+    f.registers.values[17] = at.flags
+    f.pc = at.rip
+    f.fromUser = (at.cs & 3) != 0
+    if at.vector != 14 && at.vector != 8 { return }
+    local address: usize = 0
+    __builtin_asm("mov {0}, cr2", out(reg) address)
+    f.address = address
+    if at.vector == 14 {
+        f.hasAddress = true
+        // The bit for an instruction fetch is set only when the kernel turned on NXE or SMEP.
+        f.access = (at.error & 16) != 0 || address == at.rip ? Access.Execute : (at.error & 2) != 0 ? Access.Write : Access.Read
+    }
+    // Without room on the stack the CPU cannot deliver the page fault of an overflow: it becomes a double fault.
+    if isStack(f) {
+        f.kind = Kind.StackOverflow
+        f.hasAddress = true
+        f.access = Access.Write
+    }
+}
+
+fn onVector(at: *Frame) {
+    local task = taskOf()
+    // After a double fault or a machine check the interrupted code must not go on, not even elsewhere.
+    local fatal = at.vector == 8 || at.vector == 18
+    local g = !fatal && (at.cs & 3) == 0 ? guardOf(task) : nil
+    if g != nil {
+        g.fault.task = task
+        fill(g.fault, at)
+        hit(g)
+        at.rip = landingOf()
+        at.rsp = g.sp
+        at.flags &= ~(0x10500 as usize)      // no single step, strings upwards, no resume flag
+        return
+    }
+    local f = begin(task)
+    if f == nil { stop() }
+    fill(f, at)
+    if decide(f) != Action.Resume || fatal { stop() }
+    for i in 0..16 { at.values[i] = f.registers.values[i] }
+    at.rsp = f.registers.values[REGISTER_SP]
+    at.rip = f.registers.values[REGISTER_PC]
+    at.flags = f.registers.values[17]
+    end()
+}
+
+fn setGate(table: *Gate, vector: usize, handler: fn(), selector: u16, ist: u8) {
+    local at = handler as usize
+    table[vector] = Gate { low: (at & 0xffff) as u16, selector: selector, flags: 0x8e00 | ist as u16, middle: ((at >> 16) & 0xffff) as u16,
+                           high: (at >> 32) as u32, zero: 0 }
+}
+
+/// The operand of sidt, lidt, sgdt and lgdt: 16 bits of limit, then the address.
+fn tableAt(words: *u16) -> usize {
+    local at: usize = 0
+    for i in 0..4 { at |= words[i + 1] as usize << (i * 16) }
+    return at
+}
+
+fn setTable(words: *u16, at: usize, limit: usize) {
+    words[0] = limit as u16
+    for i in 0..4 { words[i + 1] = ((at >> (i * 16)) & 0xffff) as u16 }
+}
+
+/// Gives the CPU a task state segment whose first interrupt stack is `doubleFaultStack`, in a copy of the descriptor table it uses;
+/// the selectors of the kernel stay the same. False when that table is too large.
+fn segmentUp() -> bool {
+    local words: [u16; 5] = [0; 5]
+    local pointer: *u16 = &words[0]
+    __builtin_asm("sgdt [{0}]", in(reg) pointer)
+    local used = (words[0] as usize + 1) / 8
+    if used + 2 > 64 { return false }
+    local old = tableAt(pointer) as *u64
+    for i in 0..used { gdt[i] = old[i] }
+    local top = &doubleFaultStack as usize + 16384
+    tss[9] = (top & 0xffffffff) as u32
+    tss[10] = (top >> 32) as u32
+    tss[25] = 104 << 16         // no map of ports
+    local base = &tss as usize
+    gdt[used] = 103 | (base & 0xffffff) << 16 | 0x89 << 40 | ((base >> 24) & 0xff) << 56
+    gdt[used + 1] = base >> 32
+    setTable(pointer, &gdt as usize, (used + 2) * 8 - 1)
+    local selector = used * 8
+    __builtin_asm("lgdt [{0}]\nltr {1:x}", in(reg) pointer, in(reg) selector)
+    return true
+}
+
+export fn up(istOfKernel: u8) {
+    local task: usize = 0
+    local code: usize = 0
+    __builtin_asm("xor eax, eax\nstr ax", inout("rax") task)
+    __builtin_asm("mov eax, cs", inout("rax") code)
+    local ist = istOfKernel
+    if (task & 0xffff) == 0 && segmentUp() { ist = 1 }
+
+    local words: [u16; 5] = [0; 5]
+    local pointer: *u16 = &words[0]
+    __builtin_asm("sidt [{0}]", in(reg) pointer)
+    local table = tableAt(pointer) as *Gate
+    // After a reset the table is at 0.
+    local own = table == nil || words[0] < 20 * 16 - 1
+    if own { table = &idt[0] }
+    local cs = (code & 0xffff) as u16
+    setGate(table, 0, vector0, cs, 0)
+    setGate(table, 4, vector4, cs, 0)
+    setGate(table, 5, vector5, cs, 0)
+    setGate(table, 6, vector6, cs, 0)
+    setGate(table, 8, vector8, cs, ist)
+    setGate(table, 10, vector10, cs, 0)
+    setGate(table, 11, vector11, cs, 0)
+    setGate(table, 12, vector12, cs, 0)
+    setGate(table, 13, vector13, cs, 0)
+    setGate(table, 14, vector14, cs, 0)
+    setGate(table, 16, vector16, cs, 0)
+    setGate(table, 17, vector17, cs, 0)
+    setGate(table, 18, vector18, cs, 0)
+    setGate(table, 19, vector19, cs, 0)
+    if own {
+        setTable(pointer, table as usize, 4095)
+        __builtin_asm("lidt [{0}]", in(reg) pointer)
+    }
+}

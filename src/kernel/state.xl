@@ -1,0 +1,27 @@
+// What the kernel told `install`.
+global currentTask: fn() -> usize = nil
+global haltMachine: fn() = nil
+
+export fn setState(task: fn() -> usize, halt: fn()) {
+    currentTask = task
+    haltMachine = halt
+}
+
+export fn taskOf() -> usize {
+    local task = currentTask
+    if task == nil { return 0 }
+    return task()
+}
+
+/// Stops for good.
+export fn stop() {
+    local halt = haltMachine
+    if halt != nil { halt() }
+    while true {
+#if arch == "x86_64"
+        __builtin_asm("cli\nhlt")
+#else
+        __builtin_asm("wfi")
+#endif
+    }
+}

@@ -1,0 +1,71 @@
+// The test of checks.xl as an arm64 kernel for the `virt` machine of QEMU. It prints `all passed` when it did.
+//
+//   xlc aarch64.xl --target aarch64-unknown-none --link-arg -Wl,--image-base=0x40080000 -o kernel
+//   qemu-system-aarch64 -M virt -cpu cortex-a76 -kernel kernel -display none -serial stdio
+from "checks" import run
+from "github.com/hasirciogluhq/xl-trap/kernel" import panicked
+
+const UART: usize = 0x09000000
+
+@align(16) struct Stack { bytes: [u8; 65536] }
+@align(4096) struct Table { entries: [u64; 512] }
+
+global stack: Stack
+global blocks: Table
+
+declare global __bss_start: u8
+declare global _end: u8
+
+@entry @naked fn start() {
+    __builtin_asm("adrp x0, {0}\nadd x0, x0, :lo12:{0}\nmov x1, #65536\nadd x0, x0, x1\nmov sp, x0", in(sym) stack)
+    __builtin_asm("adrp x0, {0}\nadd x0, x0, :lo12:{0}\nadrp x1, {1}\nadd x1, x1, :lo12:{1}\n1:\ncmp x0, x1\nb.hs 2f\nstrb wzr, [x0]\nadd x0, x0, #1\nb 1b\n2:",
+                  in(sym) __bss_start, in(sym) _end)
+    __builtin_asm("mov x29, #0\nmov x30, #0\nbl {0}\n1:\nwfi\nb 1b", in(sym) kernelMain)
+}
+
+fn read(at: usize) -> u32 { return __builtin_atomicLoad(at as *u32, MemoryOrder.relaxed) }
+
+fn write(at: usize, v: u32) { __builtin_atomicStore(at as *u32, v, MemoryOrder.relaxed) }
+
+fn put(c: u8) {
+    while (read(UART + 0x18) & 0x20) != 0 { }
+    write(UART, c as u32)
+}
+
+/// Turns the machine off: PSCI SYSTEM_OFF.
+fn powerOff() {
+    while true { __builtin_asm("hvc #0", in("x0") 0x84000008 as u64) }
+}
+
+/// Maps the first GiB as device memory and the second one, the RAM, as normal memory, each at its own
+/// address, and the RAM once more at 3 GiB with nothing below it; then turns the MMU and the caches on.
+fn mmuUp() {
+    blocks.entries[0] = 0x0060000000000401
+    blocks.entries[1] = 0x40000000 | 0x705
+    blocks.entries[3] = 0x40000000 | 0x705
+    local table = &blocks as u64
+    __builtin_asm("msr mair_el1, {0}\nmsr tcr_el1, {1}\nmsr ttbr0_el1, {2}\ndsb ish\ntlbi vmalle1\ndsb ish\nisb",
+                  in(reg) 0xff00 as u64, in(reg) 0x200803519 as u64, in(reg) table)
+    __builtin_asm("mrs x0, sctlr_el1\nmov x1, #0x1005\norr x0, x0, x1\nmsr sctlr_el1, x0\nisb", clobber("x0"), clobber("x1"))
+    // CPACR_EL1.FPEN: floats no longer trap.
+    __builtin_asm("msr cpacr_el1, {0}\nisb", in(reg) 0x300000 as u64)
+}
+
+fn sink(p: *u8, n: usize) { for i in 0..n { put(p[i]) } }
+
+/// Calls `body` on the stack that ends at `top`.
+@naked fn callOn(top: usize, body: fn()) {
+    __builtin_asm("stp x29, x30, [sp, #-16]!\nmov x29, sp\nmov sp, x0\nblr x1\nmov sp, x29\nldp x29, x30, [sp], #16\nret")
+}
+
+fn onSmallStack(body: fn()) { callOn(0xc0010000, body) }
+
+fn kernelMain() {
+    mmuUp()
+    run(sink, powerOff, onSmallStack, 0x80000010)
+}
+
+register(panic) fn onPanic(message: *u8) -> never {
+    panicked(message)
+    while true { }
+}

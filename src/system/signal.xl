@@ -1,5 +1,5 @@
 // What Linux and macOS share: from a signal to a Fault and back.
-from "../core/fault" import Fault, Kind, Access, REGISTER_SP, REGISTER_FP, REGISTER_PC
+from "../core/fault" import Fault, Kind, Access, isStack, REGISTER_PC
 from "../core/guard" import guardOf, hit, landingOf
 from "../core/policy" import Action, begin, end, decide
 from "../core/text" import fromParts
@@ -43,14 +43,6 @@ fn kindOf(signal: i32, code: i32) -> Kind {
 #endif
         default { return Kind.Unknown }
     }
-}
-
-/// Whether the address is where the stack would grow to: between a little below the stack pointer and the frame of the function.
-fn isStack(f: *Fault) -> bool {
-    local sp = f.registers.values[REGISTER_SP]
-    local fp = f.registers.values[REGISTER_FP]
-    local top = fp > sp && fp - sp < 0x4000000 ? fp : sp
-    return f.address + 65536 >= sp && f.address < top + 16
 }
 
 fn fill(f: *Fault, signal: i32, info: usize, context: usize) {

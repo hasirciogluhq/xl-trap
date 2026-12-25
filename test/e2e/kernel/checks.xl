@@ -1,0 +1,100 @@
+// What a kernel must be able to catch; x86_64.xl and aarch64.xl boot it.
+import * as trap from "github.com/hasirciogluhq/xl-trap/kernel"
+
+global print: trap.Sink = nil
+global finished: fn() = nil
+global nowhere: usize = 0            // an address nothing is mapped at
+global repaired: usize = 0
+global asked: u32 = 0
+
+fn say(s: str) { print(s.ptr, s.len) }
+
+fn check(ok: bool, what: str) {
+    say(ok ? "ok   " : "FAIL ")
+    say(what)
+    say("\n")
+    while !ok { }
+}
+
+fn store(p: *u64) { *p = 7 }
+
+fn forever(n: i32) -> i32 {
+    local a: [i32; 100] = [n; 100]
+    return forever(n + 1) + a[(n % 100) as usize]
+}
+
+fn illegal() {
+#if arch == "x86_64"
+    __builtin_asm("ud2")
+#else
+    __builtin_asm("mrs x0, S3_6_C1_C0_0", clobber("x0"))       // SCTLR_EL3
+#endif
+}
+
+#if arch == "x86_64"
+fn divide() { __builtin_asm("xor ecx, ecx\ndiv ecx", clobber("rax"), clobber("rcx"), clobber("rdx")) }
+#endif
+
+fn index(i: usize) -> i32 {
+    local a: [i32; 3] = [1, 2, 3]
+    return a[i]
+}
+
+/// A page fault the kernel repairs, then the last fault: a report is wanted.
+fn onFault(f: *trap.Fault) -> trap.Action {
+    asked += 1
+    if asked > 1 { return trap.Action.Report }
+    for i in 0..trap.REGISTER_FP { if f.registers.values[i] == nowhere { f.registers.values[i] = &repaired as usize } }
+    return trap.Action.Resume
+}
+
+fn overflowGuarded() {
+    local f = trap.guard(|| { forever(1) })
+    check(f.kind == trap.Kind.StackOverflow, "a stack overflow in a guard")
+}
+
+fn overflow() { forever(1) }
+
+/// Called instead of a halt, after the report.
+fn halted() {
+    check(asked == 2, "the report above")
+    say("all passed\n")
+    finished()
+}
+
+export fn run(sink: trap.Sink, done: fn(), onSmallStack: fn(fn()), unmapped: usize) {
+    print = sink
+    finished = done
+    nowhere = unmapped
+    local options = trap.defaultOptions(sink)
+    options.onFault = onFault
+    options.halt = halted
+    trap.install(&options)
+
+    local f = trap.guard(|| { asked = 0 })
+    check(f.kind == trap.Kind.None, "a guard without a fault")
+    for i in 0..3 {
+        f = trap.guard(|| { store(nowhere as *u64) })
+        check(f.kind == trap.Kind.AccessViolation && f.address == nowhere && f.access == trap.Access.Write, "a write to nowhere")
+    }
+    local place = trap.Place { function: "", file: "", line: 0, inlined: false }
+    trap.placeOf(f.pc, 0, &place)
+    check(place.function == "checks::store", "its function")
+    f = trap.guard(|| { (nowhere as fn())() })
+    check(f.kind == trap.Kind.AccessViolation && f.access == trap.Access.Execute, "a jump to nowhere")
+    f = trap.guard(|| { illegal() })
+    check(f.kind == trap.Kind.IllegalInstruction, "an illegal instruction")
+#if arch == "x86_64"
+    f = trap.guard(|| { divide() })
+    check(f.kind == trap.Kind.DivideByZero, "a division by zero")
+#endif
+    f = trap.guard(|| { index(9) })
+    check(f.kind == trap.Kind.Panic, "a panic")
+    store(nowhere as *u64)
+    check(asked == 1 && repaired == 7, "a fault the kernel repairs")
+#if arch == "aarch64"
+    // x86-64 makes a double fault of it, which nothing may survive.
+    onSmallStack(overflowGuarded)
+#endif
+    onSmallStack(overflow)
+}

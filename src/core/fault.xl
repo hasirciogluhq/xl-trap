@@ -162,3 +162,12 @@ export fn setMessage(f: *Fault, text: *u8) {
     }
     f.messageLength = n
 }
+
+/// Whether the address is where the stack would grow to: between a little below the stack pointer and the frame of the function. A
+/// fault there means that the stack ends there.
+export fn isStack(f: *Fault) -> bool {
+    local sp = f.registers.values[SP_AT]
+    local fp = f.registers.values[FP_AT]
+    local top = fp > sp && fp - sp < 0x4000000 ? fp : sp
+    return f.address + 65536 >= sp && f.address < top + 16
+}
