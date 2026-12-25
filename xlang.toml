@@ -1,0 +1,6 @@
+[package]
+name = "github.com/hasirciogluhq/xl-trap"
+description = "Catch crashes: memory access violations, division by zero, stack overflow and panics, in programs and in kernels"
+root = "src"
+
+[dependencies]

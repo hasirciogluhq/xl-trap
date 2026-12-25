@@ -1,0 +1,226 @@
+// Windows: structured exceptions. The system hands a fault first to the vectored handlers and, when no frame of the thread handles it,
+// to the unhandled exception filter. The guards are served in the first place, reports are made in the last one, so that a `__try` of
+// C code between the two still gets its own faults.
+//
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-context
+from "std" import sys
+from "../core/fault" import Fault, Kind, Access, REGISTER_SP, REGISTER_FP, REGISTER_PC
+from "../core/guard" import guardOf, hit, landingOf
+from "../core/policy" import Action, begin, end, decide
+from "../core/backtrace" import addFrame, isKnown, follow
+
+@library("kernel32") declare fn AddVectoredExceptionHandler(first: u32, handler: usize) -> usize
+@library("kernel32") declare fn RemoveVectoredExceptionHandler(handle: usize) -> u32
+@library("kernel32") declare fn SetUnhandledExceptionFilter(filter: usize) -> usize
+@library("kernel32") declare fn SetThreadStackGuarantee(size: *u32) -> i32
+@library("kernel32") declare fn RtlLookupFunctionEntry(pc: usize, base: *usize, history: usize) -> usize
+@library("kernel32") declare fn RtlVirtualUnwind(kind: u32, base: usize, pc: usize, entry: usize, context: usize, data: *usize, frame: *usize, pointers: usize) -> usize
+// Puts the guard page of the stack back after an overflow: https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/resetstkoflw
+@library("ucrtbase") declare fn _resetstkoflw() -> i32
+
+define CONTINUE_EXECUTION = -1
+define CONTINUE_SEARCH = 0
+
+/// Kept free below an overflowed stack for the filter; https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadstackguarantee
+define STACK_KEPT = 65536
+
+global vectored: usize = 0
+global filterBefore: usize = 0
+
+// Where CONTEXT keeps the registers, in the order of `registerName`.
+#if arch == "x86_64"
+const AT: [usize; 18] = [0x78, 0x90, 0x80, 0x88, 0xa8, 0xb0, 0xa0, 0x98, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8, 0x44]
+define FLAGS_AT = 0x44
+define CONTEXT_SIZE = 1232
+#elif arch == "aarch64"
+define FLAGS_AT = 4
+define CONTEXT_SIZE = 912
+#else
+#error "xl-trap supports Windows on x86-64 and arm64"
+#endif
+
+/// Where register `i` is. The flags are 32 bits, every other one is a word.
+fn placeOf(context: usize, i: usize) -> *usize {
+#if arch == "x86_64"
+    return (context + AT[i]) as *usize
+#else
+    return (context + (i == 33 ? FLAGS_AT as usize : 8 + i * 8)) as *usize
+#endif
+}
+
+fn loadRegisters(context: usize, f: *Fault) {
+    local flags = f.registers.values.len - 1
+    for i in 0..flags { f.registers.values[i] = *placeOf(context, i) }
+    f.registers.values[flags] = *(placeOf(context, flags) as *u32) as usize
+}
+
+fn storeRegisters(context: usize, f: *Fault) {
+    local flags = f.registers.values.len - 1
+    for i in 0..flags { *placeOf(context, i) = f.registers.values[i] }
+    *(placeOf(context, flags) as *u32) = f.registers.values[flags] as u32
+}
+
+/// The kind of an exception code; `None` for one that is no fault: a C++ exception, a message for a debugger.
+/// @spec https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55
+fn kindOf(code: u32) -> Kind {
+    switch {
+        case code == 0xc0000005 { return Kind.AccessViolation }
+        case code == 0xc00000fd { return Kind.StackOverflow }
+        case code == 0xc0000094 { return Kind.DivideByZero }
+        case code == 0xc0000095 { return Kind.IntegerOverflow }
+        case code >= 0xc000008d && code <= 0xc0000093, code == 0xc00002b4, code == 0xc00002b5 { return Kind.FloatingPoint }
+        case code == 0xc000001d, code == 0xc0000096 { return Kind.IllegalInstruction }
+        case code == 0x80000002 { return Kind.Misaligned }
+        case code == 0xc0000006 { return Kind.BusError }
+        case code == 0x80000003 { return Kind.Breakpoint }
+        default { return Kind.None }
+    }
+}
+
+// EXCEPTION_RECORD: the code at 0, the address of the instruction at 16, the number of parameters at 24, the parameters from 32 on.
+fn fill(f: *Fault, record: usize, context: usize) {
+    local code = *(record as *u32)
+    f.kind = kindOf(code)
+    if f.kind == Kind.None { f.kind = Kind.Unknown }
+    f.code = code as usize
+    loadRegisters(context, f)
+    f.pc = f.registers.values[REGISTER_PC]
+    // Of an access violation and an in-page error: 0 read, 1 write, 8 execute, then the address.
+    if (code != 0xc0000005 && code != 0xc0000006) || *((record + 24) as *u32) < 2 { return }
+    local what = *((record + 32) as *usize)
+    f.address = *((record + 40) as *usize)
+    f.access = what == 0 ? Access.Read : what == 1 ? Access.Write : what == 8 ? Access.Execute : Access.Unknown
+    // x86-64 does not say the address when it is none (not canonical); Windows then gives all ones.
+    f.hasAddress = f.address != ~(0 as usize)
+    if *((record + 24) as *u32) > 2 { f.detail = *((record + 48) as *usize) }      // the NTSTATUS behind an in-page error
+}
+
+/// The first to see an exception: lets a guarded thread go on at its guard.
+export(c) fn xlTrapVectored(pointers: *usize) -> i32 {
+    local record = pointers[0]
+    local kind = kindOf(*(record as *u32))
+    if kind == Kind.None || kind == Kind.Breakpoint { return CONTINUE_SEARCH }
+    local task = currentThread()
+    local guard = guardOf(task)
+    if guard == nil { return CONTINUE_SEARCH }
+    local context = pointers[1]
+    guard.fault.task = task
+    fill(guard.fault, record, context)
+    hit(guard)
+    *placeOf(context, REGISTER_PC) = landingOf()
+    *placeOf(context, REGISTER_SP) = guard.sp
+#if arch == "x86_64"
+    *((context + FLAGS_AT) as *u32) &= ~(0x10500 as u32)       // no single step, strings upwards, no resume flag
+#endif
+    return CONTINUE_EXECUTION
+}
+
+/// The last to see an exception: nothing handles it, the process is about to end.
+export(c) fn xlTrapUnhandled(pointers: *usize) -> i32 {
+    local f = begin(currentThread())
+    if f != nil {
+        fill(f, pointers[0], pointers[1])
+        faulted = pointers[1]
+        if decide(f) == Action.Resume {
+            storeRegisters(pointers[1], f)
+            end()
+            return CONTINUE_EXECUTION
+        }
+    }
+    // The filter that was there before, else Windows Error Reporting, which ends the process with the exception's code.
+    if filterBefore == 0 { return CONTINUE_SEARCH }
+    return callFilter(filterBefore, pointers)
+}
+
+/// Calls a filter with the convention of Windows: the argument in the first register, 32 bytes of stack for the callee on x86-64.
+fn callFilter(filter: usize, pointers: *usize) -> i32 {
+#if arch == "x86_64"
+    local result = filter
+    __builtin_asm("push rbx\nmov rbx, rsp\nand rsp, -16\nsub rsp, 32\ncall rax\nmov rsp, rbx\npop rbx",
+                  inout("rax") result, in("rcx") pointers, clobber("rdx"), clobber("r8"), clobber("r9"), clobber("r10"), clobber("r11"))
+#else
+    local result = pointers as usize
+    __builtin_asm("blr x9", in("x9") filter, inout("x0") result)
+#endif
+    return result as i32
+}
+
+// ---- the call chain ---------------------------------------------------------------------------------
+//
+// System libraries keep no frame pointers but have unwind data, so the chain is unwound the way the system does it. Code without
+// unwind data (the assembly of a guard) is passed with the frame pointer.
+
+@align(16) struct Context { bytes: [u8; CONTEXT_SIZE] }
+
+global faulted: usize = 0
+global walking: Context
+
+/// Fills `f.frames`. It works on a copy of the registers and may fault on a damaged stack, which its caller guards against.
+export fn walkSystem(f: *Fault) {
+    local context = &walking as usize
+    for i in 0..CONTEXT_SIZE as usize { walking.bytes[i] = *((faulted + i) as *u8) }
+    addFrame(f, f.pc)
+    for i in 0..f.frames.len {
+        local pc = *placeOf(context, REGISTER_PC)
+        local sp = *placeOf(context, REGISTER_SP)
+        local base: usize = 0
+        local entry = RtlLookupFunctionEntry(pc, &base, 0)
+        if entry != 0 {
+            local data: usize = 0
+            local frame: usize = 0
+            RtlVirtualUnwind(0, base, pc, entry, context, &data, &frame, 0)
+        } else if i == 0 {
+            // A leaf function, or a jump to no code at all: the return address is where the call left it.
+#if arch == "x86_64"
+            *placeOf(context, REGISTER_PC) = *(sp as *usize)
+            *placeOf(context, REGISTER_SP) = sp + 8
+#else
+            *placeOf(context, REGISTER_PC) = *placeOf(context, 30)
+#endif
+        } else {
+            if isKnown(pc) { follow(f, *placeOf(context, REGISTER_FP)) }
+            return
+        }
+        local next = *placeOf(context, REGISTER_PC)
+        if next == 0 || (*placeOf(context, REGISTER_SP) <= sp && i > 0) { return }
+        addFrame(f, next)
+    }
+}
+
+// ---- the process and its threads ----------------------------------------------------------------------
+
+export fn install() -> bool {
+    vectored = AddVectoredExceptionHandler(1, xlTrapVectored as usize)
+    if vectored == 0 { return false }
+    filterBefore = SetUnhandledExceptionFilter(xlTrapUnhandled as usize)
+    return true
+}
+
+export fn uninstall() {
+    RemoveVectoredExceptionHandler(vectored)
+    SetUnhandledExceptionFilter(filterBefore)
+    filterBefore = 0
+}
+
+/// Keeps room for the filter below an overflowed stack.
+export fn threadUp() -> usize {
+    local size: u32 = STACK_KEPT
+    SetThreadStackGuarantee(&size)
+    return 0
+}
+
+export fn threadDown(token: usize) { }
+
+export fn currentThread() -> usize { return sys.sysThreadId() as usize }
+
+/// An overflow took the guard page away; without it the next one would end the process without a word.
+export fn afterHit(f: *Fault) {
+    if f.kind == Kind.StackOverflow { _resetstkoflw() }
+}
+
+export fn finish(code: i32) -> never { sys.sysExit(code) }
+
+export fn writeError(p: *u8, n: usize) { sys.sysWriteFile(2, p, n) }

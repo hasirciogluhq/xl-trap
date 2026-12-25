@@ -1,0 +1,164 @@
+// What happened: the kind of a fault, where, and the registers of the CPU at that moment. Plain data that a signal handler or a
+// kernel fills in; nothing here allocates, locks or calls the OS.
+from "text" import fromParts
+
+/// What went wrong.
+export enum Kind: u32 {
+    /// Nothing happened.
+    None
+    /// Memory that is not there, or that may not be used this way.
+    AccessViolation
+    /// The stack is used up.
+    StackOverflow
+    /// An integer division by zero that the compiler did not check. x86 reports `MIN / -1` the same way.
+    DivideByZero
+    IntegerOverflow
+    /// A floating-point exception the program turned on.
+    FloatingPoint
+    /// Bytes that are no instruction, or an instruction only the OS may run.
+    IllegalInstruction
+    /// An address the instruction needs aligned and that is not.
+    Misaligned
+    /// The memory or the file behind an address failed: a truncated mapped file, a disk or hardware error.
+    BusError
+    Breakpoint
+    /// The program ended itself with `abort`.
+    Abort
+    /// `panic`, or a check of the language that failed: an index out of range, a contract.
+    Panic
+    /// A fault while the CPU was delivering another one (kernels).
+    DoubleFault
+    /// The hardware reports an error of its own (kernels).
+    MachineCheck
+    Unknown
+}
+
+/// What the instruction was doing with the address.
+export enum Access: u32 { Unknown, Read, Write, Execute }
+
+#if arch == "x86_64"
+define REGISTERS = 18
+define SP_AT = 7
+define FP_AT = 6
+define PC_AT = 16
+const NAMES: str = "rax rbx rcx rdx rsi rdi rbp rsp r8  r9  r10 r11 r12 r13 r14 r15 rip flg "
+#elif arch == "aarch64"
+define REGISTERS = 34
+define SP_AT = 31
+define FP_AT = 29
+define PC_AT = 32
+const NAMES: str = "x0  x1  x2  x3  x4  x5  x6  x7  x8  x9  x10 x11 x12 x13 x14 x15 x16 x17 x18 x19 x20 x21 x22 x23 x24 x25 x26 x27 x28 fp  lr  sp  pc  psr "
+#elif arch == "arm"
+define REGISTERS = 17
+define SP_AT = 13
+define FP_AT = 11
+define PC_AT = 15
+const NAMES: str = "r0  r1  r2  r3  r4  r5  r6  r7  r8  r9  r10 fp  r12 sp  lr  pc  psr "
+#else
+#error "xl-trap supports x86-64, arm64 and Cortex-M"
+#endif
+
+/// The general registers, in the order of `registerName`.
+export struct Registers {
+    values: [usize; REGISTERS]
+}
+
+export const REGISTER_COUNT: usize = REGISTERS
+export const REGISTER_SP: usize = SP_AT
+export const REGISTER_FP: usize = FP_AT
+export const REGISTER_PC: usize = PC_AT
+
+/// The name of register `i`, below `REGISTER_COUNT`.
+export fn registerName(i: usize) -> str {
+    local at = i * 4
+    local n: usize = 4
+    while n > 0 && NAMES[at + n - 1] == b' ' { n -= 1 }
+    return fromParts((NAMES.ptr as usize + at) as *u8, n)
+}
+
+export const MAX_FRAMES: usize = 64
+export const MAX_MESSAGE: usize = 256
+
+/// A caught fault.
+export struct Fault {
+    kind: Kind
+    access: Access
+    /// The address the instruction used, when `hasAddress`.
+    address: usize
+    hasAddress: bool
+    /// The code came from user space (kernels only).
+    fromUser: bool
+    /// The instruction that failed; 0 for a panic.
+    pc: usize
+    /// The thread; in a kernel what `Options.task` says.
+    task: usize
+    /// What the platform calls it: the signal, the NTSTATUS, the vector, ESR_EL1 or CFSR.
+    code: usize
+    /// More of that: `si_code`, the error code of the vector, HFSR.
+    detail: usize
+    registers: Registers
+    /// The call chain, the innermost first: the failed instruction, then return addresses.
+    frames: [usize; 64]
+    frameCount: usize
+    /// The text of a panic, `messageLength` bytes.
+    message: [u8; 256]
+    messageLength: usize
+}
+
+/// The text of a panic, empty for any other fault. It lives as long as `f`.
+export fn messageOf(f: *Fault) -> str {
+    return fromParts(&f.message[0], f.messageLength)
+}
+
+/// What the kind is called in a report.
+export fn kindName(k: Kind) -> str {
+    switch k {
+        case Kind.None { return "no fault" }
+        case Kind.AccessViolation { return "access violation" }
+        case Kind.StackOverflow { return "stack overflow" }
+        case Kind.DivideByZero { return "division by zero" }
+        case Kind.IntegerOverflow { return "integer overflow" }
+        case Kind.FloatingPoint { return "floating-point exception" }
+        case Kind.IllegalInstruction { return "illegal instruction" }
+        case Kind.Misaligned { return "misaligned access" }
+        case Kind.BusError { return "bus error" }
+        case Kind.Breakpoint { return "breakpoint" }
+        case Kind.Abort { return "abort" }
+        case Kind.Panic { return "panic" }
+        case Kind.DoubleFault { return "double fault" }
+        case Kind.MachineCheck { return "machine check" }
+        default { return "unknown fault" }
+    }
+}
+
+/// A fault that says nothing yet.
+export fn noFault() -> Fault {
+    return Fault { kind: Kind.None, access: Access.Unknown, address: 0, hasAddress: false, fromUser: false, pc: 0, task: 0, code: 0, detail: 0,
+                   registers: Registers { values: [0; REGISTERS] }, frames: [0; 64], frameCount: 0, message: [0; 256], messageLength: 0 }
+}
+
+/// Makes `f` a fault that says nothing yet. The arrays keep their old bytes: their lengths are 0.
+export fn clearFault(f: *Fault) {
+    f.kind = Kind.None
+    f.access = Access.Unknown
+    f.address = 0
+    f.hasAddress = false
+    f.fromUser = false
+    f.pc = 0
+    f.task = 0
+    f.code = 0
+    f.detail = 0
+    f.frameCount = 0
+    f.messageLength = 0
+    for i in 0..REGISTERS as usize { f.registers.values[i] = 0 }
+}
+
+/// Copies the text of a panic, cut to what fits.
+export fn setMessage(f: *Fault, text: *u8) {
+    local n: usize = 0
+    while text != nil && n < MAX_MESSAGE && text[n] != 0 {
+        f.message[n] = text[n]
+        n += 1
+    }
+    f.messageLength = n
+}

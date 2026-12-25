@@ -1,0 +1,111 @@
+// Really crashes, one way for each name given on the command line; test/run.sh checks the report and how the process ends.
+from "std" import println, String, Option, panic, threadStart, threadJoin, sleepMs, sys
+from "std/os" import args
+import * as trap from "github.com/hasirciogluhq/xl-trap"
+
+/// Writes through an address that is not there.
+fn store(p: *i32) { *p = 7 }
+
+fn middle(p: *i32) -> i32 {
+    store(p)
+    return 1
+}
+
+fn forever(n: i32) -> i32 {
+    local a: [i32; 100] = [n; 100]
+    return forever(n + 1) + a[(n % 100) as usize]
+}
+
+fn divide(a: i32, b: i32) -> i32 {
+#if arch == "x86_64"
+    local low: u32 = a as u32
+    __builtin_asm("cdq\nidiv ecx", inout("rax") low, in("rcx") b as u32, clobber("rdx"))
+    return low as i32
+#else
+    // The CPU gives 0 for a division by zero; only the compiler's check catches it.
+    return a / b
+#endif
+}
+
+fn illegal() {
+#if arch == "x86_64"
+    __builtin_asm("ud2")
+#else
+    local v: u64 = 0
+    __builtin_asm("mrs {0}, sctlr_el1", out(reg) v)
+#endif
+}
+
+fn overflowThread(arg: *void) {
+    local token = trap.enterThread()
+    forever(1)
+    trap.leaveThread(token)
+}
+
+fn faultThread(arg: *void) { store(64 as *i32) }
+
+/// Maps nothing and allocates nothing: only says that it ran.
+fn quiet(f: *trap.Fault) -> trap.Action { return trap.Action.Exit }
+
+global page: *void = nil
+
+/// Makes the page the program wrote to, so that the write works the second time.
+fn repair(f: *trap.Fault) -> trap.Action {
+    if f.kind != trap.Kind.AccessViolation { return trap.Action.Report }
+#if arch == "x86_64"
+    // Points the write at the page that is there.
+    f.registers.values[0] = page as usize
+    for i in 1..16 { if f.registers.values[i] == 64 { f.registers.values[i] = page as usize } }
+#else
+    for i in 0..29 { if f.registers.values[i] == 64 { f.registers.values[i] = page as usize } }
+#endif
+    return trap.Action.Resume
+}
+
+fn broken(f: *trap.Fault) -> trap.Action {
+    store(nil)
+    return trap.Action.Exit
+}
+
+fn panicking(f: *trap.Fault) -> trap.Action { panic("in the handler") }
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local all = args.fromArgv(argc, argv)
+    local what = all.get(1).asStr()
+    local options = trap.defaultOptions()
+    if what == "quiet" { options.onFault = quiet }
+    if what == "resume" { options.onFault = repair }
+    if what == "broken" { options.onFault = broken }
+    if what == "panicking" { options.onFault = panicking }
+    if !trap.installWith(options) { return 9 }
+    println("before")
+    switch {
+        case what == "write", what == "quiet", what == "broken", what == "panicking" { return middle(16 as *i32) }
+        case what == "read" { return *(4096 as *i32) }
+        case what == "jump" {
+            local f = 0x1230 as fn()
+            f()
+        }
+        case what == "divide" { return divide(5, all.length() as i32 - 2) }
+        case what == "illegal" { illegal() }
+        case what == "overflow" { return forever(1) }
+        case what == "thread" { threadJoin(threadStart(overflowThread, nil)) }
+        case what == "many" {
+            for i in 0..8 { threadStart(faultThread, nil) }
+            sleepMs(20000)
+        }
+        case what == "panic" { panic("no more tea") }
+        case what == "index" {
+            local a: [i32; 3] = [1, 2, 3]
+            return a[all.length() + 5]
+        }
+        case what == "resume" {
+            page = sys.sysMap(4096)
+            middle(64 as *i32)
+            println("resumed {}", *(page as *i32))
+            return 0
+        }
+        default { return 8 }
+    }
+    return 7
+}

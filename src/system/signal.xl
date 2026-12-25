@@ -1,0 +1,135 @@
+// What Linux and macOS share: from a signal to a Fault and back.
+from "../core/fault" import Fault, Kind, Access, REGISTER_SP, REGISTER_FP, REGISTER_PC
+from "../core/guard" import guardOf, hit, landingOf
+from "../core/policy" import Action, begin, end, decide
+from "../core/text" import fromParts
+from "../core/backtrace" import walk
+from "std" import sys
+#if os == "linux"
+from "linux" import takeSignals, giveBack, hasAltStack, setAltStack, threadOf, raise, codeOf, addressOf, loadRegisters, storeRegisters,
+    redirect, accessOf, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS
+#else
+from "macos" import takeSignals, giveBack, hasAltStack, setAltStack, threadOf, raise, codeOf, addressOf, loadRegisters, storeRegisters,
+    redirect, accessOf, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS
+#endif
+
+export const SIGNAL_COUNT: usize = 7
+#if os == "linux"
+export const SIGNALS: [i32; 7] = [11, 7, 8, 4, 5, 6, 31]         // SEGV BUS FPE ILL TRAP ABRT SYS
+#else
+export const SIGNALS: [i32; 7] = [11, 10, 8, 4, 5, 6, 12]
+#endif
+
+/// Room for the handler, the report and what the kernel saves of large vector registers (AVX-512, AMX, SVE).
+define ALT_STACK = 131072
+
+fn kindOf(signal: i32, code: i32) -> Kind {
+    switch {
+        case signal == SIGSEGV { return Kind.AccessViolation }
+        // si_code 1 is BUS_ADRALN. macOS reports memory that is there but protected as SIGBUS too.
+#if os == "macos"
+        case signal == SIGBUS { return code == 1 ? Kind.Misaligned : Kind.AccessViolation }
+#else
+        case signal == SIGBUS { return code == 1 ? Kind.Misaligned : Kind.BusError }
+#endif
+        case signal == SIGILL, signal == SIGSYS { return Kind.IllegalInstruction }
+        case signal == SIGTRAP { return Kind.Breakpoint }
+        case signal == SIGABRT { return Kind.Abort }
+#if os == "macos"
+        // FPE_INTDIV is 7 and FPE_INTOVF 8 there (sys/signal.h).
+        case signal == SIGFPE { return code == 8 ? Kind.IntegerOverflow : code == 7 || code == 0 ? Kind.DivideByZero : Kind.FloatingPoint }
+#else
+        case signal == SIGFPE { return code == 1 ? Kind.DivideByZero : code == 2 ? Kind.IntegerOverflow : Kind.FloatingPoint }
+#endif
+        default { return Kind.Unknown }
+    }
+}
+
+/// Whether the address is where the stack would grow to: between a little below the stack pointer and the frame of the function.
+fn isStack(f: *Fault) -> bool {
+    local sp = f.registers.values[REGISTER_SP]
+    local fp = f.registers.values[REGISTER_FP]
+    local top = fp > sp && fp - sp < 0x4000000 ? fp : sp
+    return f.address + 65536 >= sp && f.address < top + 16
+}
+
+fn fill(f: *Fault, signal: i32, info: usize, context: usize) {
+    local code = codeOf(info)
+    f.kind = kindOf(signal, code)
+    f.code = signal as usize
+    f.detail = code as u32 as usize
+    loadRegisters(context, f)
+    f.pc = f.registers.values[REGISTER_PC]
+    // 128 is SI_KERNEL: x86 does not say the address when it is none (not canonical).
+    if (signal != SIGSEGV && signal != SIGBUS) || code <= 0 || code == 128 { return }
+    f.address = addressOf(info)
+    f.hasAddress = true
+    f.access = f.address == f.pc ? Access.Execute : accessOf(context)
+    if f.kind == Kind.AccessViolation && isStack(f) { f.kind = Kind.StackOverflow }
+}
+
+/// The handler of every signal of `SIGNALS`, on the alternate stack.
+export fn onSignal(signal: i32, info: usize, context: usize) {
+    local task = threadOf()
+    // Code 0 and below: sent by a program, not raised by an instruction.
+    local own = codeOf(info) > 0
+    local guard = own ? guardOf(task) : nil
+    if guard != nil {
+        guard.fault.task = task
+        fill(guard.fault, signal, info, context)
+        hit(guard)
+        redirect(context, landingOf(), guard.sp)
+        return
+    }
+    local f = begin(task)
+    if f != nil {
+        fill(f, signal, info, context)
+        if decide(f) == Action.Resume {
+            storeRegisters(context, f)
+            end()
+            return
+        }
+    }
+    // The handler that was there before gets the fault now: the instruction fails again when this one returns, or the signal is sent
+    // again when no instruction raised it. Without one the system ends the program, with a core dump where that is on.
+    for i in 0..SIGNAL_COUNT {
+        if SIGNALS[i] == signal { giveBack(i) }
+    }
+    if !own || signal == SIGTRAP || signal == SIGSYS { raise(signal) }
+}
+
+export fn install() -> bool { return takeSignals() }
+
+export fn uninstall() {
+    for i in 0..SIGNAL_COUNT { giveBack(i) }
+}
+
+/// Prepares the calling thread: gives it an alternate stack, without which a stack overflow cannot be handled. 0 when it has one
+/// already, else what `threadDown` takes.
+export fn threadUp() -> usize {
+    if hasAltStack() { return 0 }
+    local base = sys.sysMapGuarded(ALT_STACK) as usize
+    if base == 0 { return 0 }
+    if !setAltStack(base, ALT_STACK) {
+        sys.sysUnmapGuarded(base as *void, ALT_STACK)
+        return 0
+    }
+    return base
+}
+
+export fn threadDown(base: usize) {
+    if base == 0 { return }
+    setAltStack(0, ALT_STACK)
+    sys.sysUnmapGuarded(base as *void, ALT_STACK)
+}
+
+export fn currentThread() -> usize { return threadOf() }
+
+/// After a guard caught a fault: nothing to repair.
+export fn afterHit(f: *Fault) { }
+
+export fn finish(code: i32) -> never { sys.sysExit(code) }
+
+export fn writeError(p: *u8, n: usize) { sys.sysWriteFile(2, p, n) }
+
+export fn walkSystem(f: *Fault) { walk(f) }

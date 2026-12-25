@@ -1,0 +1,174 @@
+// Running code so that a fault in it comes back as a value.
+//
+// `enter` puts a record of the running task in a list, saves the registers a call must keep on the stack and calls the code. When
+// the code faults, the handler of the platform finds the record (`landingOf`) and lets the interrupted code go on in `landed` with
+// the stack pointer of that moment: the frames in between are gone, no `defer` and no destructor of theirs has run.
+//
+// It is the same everywhere because every platform lets a handler change where the interrupted code goes on: ucontext_t on Linux and
+// macOS, CONTEXT on Windows, the saved registers of an exception in a kernel.
+from "fault" import Fault, clearFault
+
+/// One running guard; it is on the stack of the code that called `enter`.
+export struct Guard {
+    sp: usize
+    task: usize
+    fault: *Fault
+    hit: bool
+    next: *Guard
+}
+
+global guards: usize = 0           // the newest first, of all tasks
+global busy: u32 = 0
+
+/// Takes the lock of the list and gives what `unlock` needs. No code under it can fault. In a kernel the interrupts of this CPU stay
+/// off as long, since an interrupt handler may use a guard too.
+fn lock() -> usize {
+    local state: usize = 0
+#if os == "none"
+#if arch == "x86_64"
+    __builtin_asm("pushfq\npop {0}\ncli", out(reg) state)
+#elif arch == "aarch64"
+    __builtin_asm("mrs {0}, daif\nmsr daifset, #3", out(reg) state)
+#else
+    __builtin_asm("mrs {0}, primask\ncpsid i", out(reg) state)
+#endif
+#endif
+    while __builtin_atomicXchg(&busy, 1, MemoryOrder.acquire) != 0 { pause() }
+    return state
+}
+
+fn unlock(state: usize) {
+    __builtin_atomicStore(&busy, 0, MemoryOrder.release)
+#if os == "none"
+#if arch == "x86_64"
+    if (state & 0x200) != 0 { __builtin_asm("sti") }
+#elif arch == "aarch64"
+    __builtin_asm("msr daif, {0}", in(reg) state)
+#else
+    __builtin_asm("msr primask, {0}", in(reg) state)
+#endif
+#endif
+}
+
+/// Tells the CPU that it is waiting for another one.
+export fn pause() {
+#if arch == "x86_64"
+    __builtin_asm("pause")
+#else
+    __builtin_asm("yield")
+#endif
+}
+
+/// Calls `body(arg)`, and is where a fault in it comes back to. `sp` gets the stack pointer `landed` needs.
+@naked fn launch(sp: *usize, body: fn(*void), arg: *void) {
+#if arch == "x86_64"
+    __builtin_asm("push rbp\nmov rbp, rsp\npush rbx\npush r12\npush r13\npush r14\npush r15")
+#if os == "windows"
+    // xmm6 to xmm15 belong to the caller too.
+    __builtin_asm("sub rsp, 520\nfxsave64 [rsp]")
+#else
+    __builtin_asm("sub rsp, 8")
+#endif
+    __builtin_asm("mov [rdi], rsp\nmov rdi, rdx\ncall rsi\njmp {0}", in(sym) landed)
+#elif arch == "aarch64"
+    __builtin_asm("stp x29, x30, [sp, #-176]!\nmov x29, sp\nstp x19, x20, [sp, #16]\nstp x21, x22, [sp, #32]\nstp x23, x24, [sp, #48]\nstp x25, x26, [sp, #64]\nstp x27, x28, [sp, #80]")
+#if os != "none"
+    __builtin_asm("stp d8, d9, [sp, #96]\nstp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]")
+#endif
+    __builtin_asm("mov x9, sp\nstr x9, [x0]\nmov x9, x1\nmov x0, x2\nblr x9\nb {0}", in(sym) landed)
+#else
+    __builtin_asm("push {r4-r11, lr}\nsub sp, sp, #4\nmov r3, sp\nstr r3, [r0]\nmov r0, r2\nblx r1\nb {0}", in(sym) landed)
+#endif
+}
+
+/// The second half of `launch`: gives the registers back and returns to its caller. A fault continues here.
+@naked fn landed() {
+#if arch == "x86_64"
+#if os == "windows"
+    __builtin_asm("fxrstor64 [rsp]\nadd rsp, 520")
+#else
+    __builtin_asm("add rsp, 8")
+#endif
+    __builtin_asm("pop r15\npop r14\npop r13\npop r12\npop rbx\npop rbp\nret")
+#elif arch == "aarch64"
+#if os != "none"
+    __builtin_asm("ldp d8, d9, [sp, #96]\nldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]")
+#endif
+    __builtin_asm("ldp x19, x20, [sp, #16]\nldp x21, x22, [sp, #32]\nldp x23, x24, [sp, #48]\nldp x25, x26, [sp, #64]\nldp x27, x28, [sp, #80]\nldp x29, x30, [sp], #176\nret")
+#else
+    __builtin_asm("add sp, sp, #4\npop {r4-r11, pc}")
+#endif
+}
+
+/// Runs `body(arg)` for `task`. False when it faulted; `fault` then says how.
+export fn enter(task: usize, body: fn(*void), arg: *void, fault: *Fault) -> bool {
+    clearFault(fault)
+    local g = Guard { sp: 0, task: task, fault: fault, hit: false, next: nil }
+    local state = lock()
+    // The record is out of the list again before this function returns, so the list keeps its address as a number.
+    g.next = guards as *Guard
+    guards = &g as usize
+    unlock(state)
+    launch(&g.sp, body, arg)
+    // After a fault the handler has taken the record out.
+    state = lock()
+    local failed = g.hit
+    if !failed { remove(&g) }
+    unlock(state)
+    return !failed
+}
+
+fn remove(g: *Guard) {
+    if guards == g as usize {
+        guards = g.next as usize
+        return
+    }
+    local at = guards as *Guard
+    while at != nil {
+        if at.next == g {
+            at.next = g.next
+            return
+        }
+        at = at.next
+    }
+}
+
+/// The innermost guard of `task`, or nil. It stays valid while the task does not go on.
+export fn guardOf(task: usize) -> *Guard {
+    local state = lock()
+    local at = guards as *Guard
+    while at != nil && (at.task != task || at.sp == 0) { at = at.next }
+    unlock(state)
+    return at
+}
+
+/// Ends the guard `g` with a fault. The task must go on at `landingOf()` with the stack pointer `g.sp`.
+export fn hit(g: *Guard) {
+    local state = lock()
+    remove(g)
+    g.hit = true
+    unlock(state)
+}
+
+/// Where a task whose guard was hit goes on.
+export fn landingOf() -> usize {
+    return landed as usize
+}
+
+/// Goes on at the guard `g`, which was hit, from ordinary code: a panic.
+@naked fn leap(sp: usize) {
+#if arch == "x86_64"
+    __builtin_asm("mov rsp, rdi\njmp {0}", in(sym) landed)
+#else
+#if arch == "aarch64"
+    __builtin_asm("mov sp, x0\nb {0}", in(sym) landed)
+#else
+    __builtin_asm("mov sp, r0\nb {0}", in(sym) landed)
+#endif
+#endif
+}
+
+export fn leave(g: *Guard) {
+    hit(g)
+    leap(g.sp)
+}

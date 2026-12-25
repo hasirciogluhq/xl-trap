@@ -1,0 +1,220 @@
+// The call chain of a fault, and the function, file and line of an address. The names come from the table the compiler puts into
+// every program (`--backtrace=on`, the default), not from debug information, so a stripped release build has them too.
+//
+// `walk` reads the stack it is given and may fault on a damaged one: call it inside a guard (guard.xl), which keeps the frames
+// found so far.
+//
+// @spec https://github.com/hasirciogluhq/xlc/blob/main/docs/codegen.md#backtrace-table
+from "fault" import Fault, Access, MAX_FRAMES, REGISTER_SP, REGISTER_FP
+from "text" import fromParts
+
+#if arch == "arm"
+define WORD_SIZE = 4
+#else
+define WORD_SIZE = 8
+#endif
+
+/// Where an address is in the source. One address has several places when calls were inlined.
+export struct Place {
+    function: str
+    file: str
+    line: u32
+    /// The function was inlined into the one of the next place.
+    inlined: bool
+}
+
+/// One function of the table.
+struct Entry {
+    start: usize
+    size: usize
+    numbers: usize
+    texts: usize
+}
+
+struct Reader { at: *u8 }
+
+fn number(r: *Reader) -> u32 {
+    local v: u32 = 0
+    local shift: u32 = 0
+    while shift < 35 {
+        local b = r.at[0]
+        r.at = (r.at as usize + 1) as *u8
+        v |= (b & 127) as u32 << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    return v
+}
+
+/// The text the number at the cursor names.
+fn text(r: *Reader, texts: usize) -> str {
+    local t = Reader { at: (texts + number(r) as usize) as *u8 }
+    local n = number(&t) as usize
+    return fromParts(t.at, n)
+}
+
+fn skip(r: *Reader, n: u32) {
+    for i in 0..n { number(r) }
+}
+
+fn word(at: usize) -> usize { return *(at as *usize) }
+
+fn half(at: usize) -> usize { return *(at as *u32) as usize }
+
+/// A code address without the bit that marks T32 code on a Cortex-M.
+fn plain(at: usize) -> usize {
+#if arch == "arm"
+    return at & ~(1 as usize)
+#else
+    return at
+#endif
+}
+
+/// Finds the function that holds `pc`.
+fn find(pc: usize, out: *Entry) -> bool {
+    local block = __builtin_backtraceStart() as usize
+    local end = __builtin_backtraceEnd() as usize
+    while block < end {
+        local size = half(block)
+        if size == 0 {
+            block += WORD_SIZE      // padding between two objects
+            continue
+        }
+        local at = block + 16
+        for i in 0..half(block + 4) {
+            local start = plain(word(at))
+            if pc >= start && pc - start < half(at + WORD_SIZE) {
+                *out = Entry { start: start, size: half(at + WORD_SIZE), numbers: block + half(at + WORD_SIZE + 4), texts: block + half(block + 8) }
+                return true
+            }
+            at += WORD_SIZE + 8
+        }
+        block += size
+    }
+    return false
+}
+
+/// Whether `pc` is in code of the xlang compiler.
+export fn isKnown(pc: usize) -> bool {
+    local e = Entry { start: 0, size: 0, numbers: 0, texts: 0 }
+    return find(plain(pc), &e)
+}
+
+/// The place of the instruction at `pc`, the innermost inlined call first, one `depth` at a time. False when there is no more.
+/// For a return address pass one byte less: the call may be the last instruction of its line.
+export fn placeOf(pc: usize, depth: usize, out: *Place) -> bool {
+    local e = Entry { start: 0, size: 0, numbers: 0, texts: 0 }
+    if !find(plain(pc), &e) { return false }
+    local offset = (plain(pc) - e.start) as u32
+    local r = Reader { at: e.numbers as *u8 }
+    local name = text(&r, e.texts)
+    local fileCount = number(&r)
+    local files = r
+    skip(&r, fileCount)
+    local scopeCount = number(&r)
+    local scopes = r
+    skip(&r, scopeCount * 4)
+
+    local at: u32 = 0
+    local file: u32 = 0
+    local scope: u32 = 0
+    local line: u32 = 0
+    for i in 0..number(&r) {
+        local step = number(&r)
+        if at + step / 2 > offset { break }
+        at += step / 2
+        if step % 2 == 1 {
+            file = number(&r)
+            scope = number(&r)
+        }
+        local d = number(&r)
+        line = d % 2 == 1 ? line - (d + 1) / 2 : line + d / 2
+    }
+
+    local left = depth
+    while scope != 0 && scope <= scopeCount {
+        local s = scopes
+        skip(&s, (scope - 1) * 4)
+        local up = number(&s)
+        local called = text(&s, e.texts)
+        if left == 0 {
+            *out = Place { function: called, file: fileName(files, file, fileCount, e.texts), line: line, inlined: true }
+            return true
+        }
+        left -= 1
+        file = number(&s)
+        line = number(&s)
+        scope = up
+    }
+    if left != 0 { return false }
+    *out = Place { function: name, file: fileName(files, file, fileCount, e.texts), line: line, inlined: false }
+    return true
+}
+
+fn fileName(files: Reader, i: u32, count: u32, texts: usize) -> str {
+    if i >= count { return "" }
+    local r = files
+    skip(&r, i)
+    return text(&r, texts)
+}
+
+/// Adds a frame unless it is one already or the list is full.
+export fn addFrame(f: *Fault, at: usize) {
+    if at == 0 || f.frameCount == MAX_FRAMES { return }
+    f.frames[f.frameCount] = at
+    f.frameCount += 1
+}
+
+/// The return address of the innermost function when it is not in the frame-pointer chain yet: the function has no frame of its
+/// own, has not made it, or the program jumped to an address without code. 0 when the chain has it.
+fn missedCaller(f: *Fault) -> usize {
+    local e = Entry { start: 0, size: 0, numbers: 0, texts: 0 }
+    local known = find(plain(f.pc), &e)
+    if !known && f.access != Access.Execute { return 0 }
+#if arch == "x86_64"
+    local sp = f.registers.values[REGISTER_SP]
+    if !known || f.pc == e.start { return word(sp) }
+    local code = e.start as *u8
+    // push rbp; mov rbp, rsp
+    if code[0] != 0x55 { return word(sp) }
+    return f.pc == e.start + 1 ? word(sp + 8) : 0
+#elif arch == "aarch64"
+    local lr = f.registers.values[30]
+    if !known { return lr }
+    // The frame record is made with `stp x29, x30, [sp, ...]` or `[sp, #...]!`, then x29 is set.
+    local code = e.start as *u32
+    for i in 0..e.size / 4 {
+        if i == 12 { break }
+        if (code[i] & 0xffc07fff) == 0xa9007bfd || (code[i] & 0xffc07fff) == 0xa9807bfd {
+            // The next instruction that writes x29 ends the prolog: `mov x29, sp` or `add x29, sp, #n`.
+            local made = i + 1
+            while made < i + 8 && made < e.size / 4 && (code[made] & 0xff8003ff) != 0x910003fd { made += 1 }
+            return f.pc <= e.start + made * 4 ? lr : 0
+        }
+    }
+    return lr
+#else
+    return !known ? f.registers.values[14] & ~(1 as usize) : 0
+#endif
+}
+
+/// Fills `f.frames` from `f.registers`, along the frame-pointer chain: at the frame pointer are the caller's frame pointer and the
+/// return address. Code that keeps no frame pointer (most C libraries) ends the chain.
+export fn walk(f: *Fault) {
+    addFrame(f, f.pc)
+    addFrame(f, missedCaller(f))
+    follow(f, f.registers.values[REGISTER_FP])
+}
+
+/// The rest of the chain from the frame pointer `fp` on.
+export fn follow(f: *Fault, from_: usize) {
+    local fp = from_
+    while f.frameCount < MAX_FRAMES && fp != 0 && fp % WORD_SIZE == 0 {
+        local up = word(fp)
+        local ra = word(fp + WORD_SIZE)
+        if ra == 0 { return }
+        addFrame(f, ra)
+        if up <= fp { return }      // the stack grows down, so a caller's frame is above; anything else is damage
+        fp = up
+    }
+}

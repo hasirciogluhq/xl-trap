@@ -1,0 +1,82 @@
+// What happens with a fault no guard is waiting for: the call chain is collected, the handler of the program is asked, the report is
+// written. One task at a time does this; another one that faults meanwhile waits, and a fault while handling one ends the program.
+from "fault" import Fault, Kind, clearFault
+from "guard" import enter, pause
+from "text" import Sink
+from "backtrace" import follow
+from "report" import writeReport
+
+/// What a handler wants done with a fault.
+export enum Action: u32 {
+    /// Write the report, then end as the platform does after such a fault.
+    Report
+    /// End without a report.
+    Exit
+    /// Go on with the registers in `Fault.registers`, which the handler may have changed: the failed instruction runs again, or the
+    /// one the handler set as pc. Not possible after a panic, a double fault or a machine check.
+    Resume
+}
+
+export type Handler = fn(*Fault) -> Action
+
+export struct Policy {
+    handler: Handler
+    sink: Sink
+    registers: bool
+    /// Collects the call chain.
+    walk: fn(*Fault)
+}
+
+global policy: Policy
+global owner: usize = 0          // the task that handles a fault, plus 1
+global current: Fault            // its fault
+global nested: Fault             // a fault while handling it
+global answer: Action
+
+export fn setPolicy(p: *Policy) { policy = *p }
+
+/// Waits until this task may handle a fault and gives the record to fill in. nil when it is handling one already.
+export fn begin(task: usize) -> *Fault {
+    while true {
+        local seen = __builtin_atomicCas(&owner, 0, task + 1, MemoryOrder.acquire)
+        if seen == 0 { break }
+        if seen == task + 1 { return nil }
+        pause()
+    }
+    clearFault(&current)
+    current.task = task
+    return &current
+}
+
+export fn end() { __builtin_atomicStore(&owner, 0, MemoryOrder.release) }
+
+/// Handles the fault `begin` gave, whose registers and kind are filled in. The task still owns the record afterwards.
+export fn decide(f: *Fault) -> Action {
+    if f.kind != Kind.Panic { enter(f.task, collect, f as *void, &nested) }
+    answer = Action.Report
+    if policy.handler != nil && !enter(f.task, ask, f as *void, &nested) { answer = Action.Report }
+    local final = f.kind == Kind.Panic || f.kind == Kind.DoubleFault || f.kind == Kind.MachineCheck
+    if final && answer == Action.Resume { answer = Action.Report }
+    if answer == Action.Report && policy.sink != nil { enter(f.task, report, f as *void, &nested) }
+    return answer
+}
+
+fn collect(f: *void) { policy.walk(f as *Fault) }
+
+/// The chain of a panic starts at a frame pointer, not at a failed instruction.
+struct Chain { fault: *Fault, fp: usize }
+
+fn collectFrom(c: *void) {
+    local chain = c as *Chain
+    follow(chain.fault, chain.fp)
+}
+
+/// Fills in the call chain of a panic from the frame at `fp` on.
+export fn chainFrom(f: *Fault, fp: usize) {
+    local c = Chain { fault: f, fp: fp }
+    enter(f.task, collectFrom, &c as *void, &nested)
+}
+
+fn ask(f: *void) { answer = policy.handler(f as *Fault) }
+
+fn report(f: *void) { writeReport(f as *Fault, policy.sink, policy.registers) }

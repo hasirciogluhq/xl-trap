@@ -1,0 +1,142 @@
+// macOS: signals through libSystem, the only interface Apple promises. The kernel turns its Mach exceptions into them.
+//
+// @spec https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/sigaction.2.html
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/signal.h
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/arm/_structs.h
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/i386/_structs.h
+from "../core/fault" import Fault, Access, REGISTER_SP, REGISTER_PC
+from "signal" import onSignal, SIGNAL_COUNT, SIGNALS
+
+define SA_ONSTACK = 1
+define SA_NODEFER = 0x10
+define SA_SIGINFO = 0x40
+
+export const SIGILL: i32 = 4
+export const SIGTRAP: i32 = 5
+export const SIGABRT: i32 = 6
+export const SIGFPE: i32 = 8
+export const SIGBUS: i32 = 10
+export const SIGSEGV: i32 = 11
+export const SIGSYS: i32 = 12
+
+@repr(c) struct SignalAction {
+    handler: usize
+    mask: u32
+    flags: i32
+}
+
+@repr(c) struct AltStack {
+    sp: usize
+    size: usize
+    flags: i32
+}
+
+@library("System") declare fn sigaction(signal: i32, new_: *SignalAction, old: *SignalAction) -> i32
+@library("System") declare fn sigaltstack(new_: *AltStack, old: *AltStack) -> i32
+@library("System") declare fn pthread_threadid_np(thread: *void, id: *u64) -> i32
+@library("System") declare fn pthread_self() -> usize
+@library("System") declare fn pthread_kill(thread: usize, signal: i32) -> i32
+
+global before: [SignalAction; 8]
+
+export(c) fn xlTrapSignal(signal: i32, info: usize, context: usize) {
+    onSignal(signal, info, context)
+}
+
+export fn takeSignals() -> bool {
+    local act = SignalAction { handler: xlTrapSignal as usize, mask: 0, flags: SA_SIGINFO | SA_ONSTACK | SA_NODEFER }
+    for i in 0..SIGNAL_COUNT {
+        if sigaction(SIGNALS[i], &act, &before[i]) != 0 {
+            for k in 0..i { giveBack(k) }
+            return false
+        }
+    }
+    return true
+}
+
+/// Puts the handler that was there before `takeSignals` back.
+export fn giveBack(i: usize) {
+    sigaction(SIGNALS[i], &before[i], nil)
+}
+
+/// Whether the thread has an alternate stack. SS_DISABLE is 4 here.
+export fn hasAltStack() -> bool {
+    local now = AltStack { sp: 0, size: 0, flags: 0 }
+    return sigaltstack(nil, &now) == 0 && (now.flags & 4) == 0
+}
+
+/// Gives the thread the alternate stack at `sp`, none when `sp` is 0.
+export fn setAltStack(sp: usize, size: usize) -> bool {
+    local new_ = AltStack { sp: sp, size: size, flags: sp == 0 ? 4 : 0 }
+    return sigaltstack(&new_, nil) == 0
+}
+
+export fn threadOf() -> usize {
+    local id: u64 = 0
+    pthread_threadid_np(nil, &id)
+    return id as usize
+}
+
+/// Sends `signal` to the calling thread.
+export fn raise(signal: i32) { pthread_kill(pthread_self(), signal) }
+
+fn word(at: usize) -> usize { return *(at as *usize) }
+
+export fn codeOf(info: usize) -> i32 { return *((info + 8) as *i32) }
+
+export fn addressOf(info: usize) -> usize { return word(info + 24) }
+
+// ucontext_t holds a pointer to the mcontext at 48; that starts with 16 bytes about the exception, then the registers.
+#if arch == "x86_64"
+const AT: [usize; 18] = [16, 24, 32, 40, 56, 48, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152]
+#endif
+
+fn placeOfRegister(context: usize, i: usize) -> *usize {
+    local machine = word(context + 48)
+#if arch == "x86_64"
+    return (machine + AT[i]) as *usize
+#else
+    return (machine + 16 + i * 8) as *usize
+#endif
+}
+
+export fn loadRegisters(context: usize, f: *Fault) {
+    for i in 0..f.registers.values.len { f.registers.values[i] = *placeOfRegister(context, i) }
+#if arch == "aarch64"
+    f.registers.values[33] &= 0xffffffff        // cpsr is 32 bits, flags of the context follow it
+#endif
+}
+
+export fn storeRegisters(context: usize, f: *Fault) {
+#if arch == "aarch64"
+    for i in 0..33 as usize { *placeOfRegister(context, i) = f.registers.values[i] }
+    *(placeOfRegister(context, 33) as *u32) = f.registers.values[33] as u32
+#else
+    for i in 0..f.registers.values.len { *placeOfRegister(context, i) = f.registers.values[i] }
+#endif
+}
+
+/// Makes the thread go on at `pc` with the stack `sp`.
+export fn redirect(context: usize, pc: usize, sp: usize) {
+    *placeOfRegister(context, REGISTER_PC) = pc
+    *placeOfRegister(context, REGISTER_SP) = sp
+#if arch == "x86_64"
+    *placeOfRegister(context, 17) &= ~(0x10500 as usize)      // no single step, strings upwards, no resume flag
+#endif
+}
+
+/// What a memory fault was doing.
+export fn accessOf(context: usize) -> Access {
+    local machine = word(context + 48)
+#if arch == "x86_64"
+    if *(machine as *u16) != 14 { return Access.Unknown }      // not a page fault
+    local error = *((machine + 4) as *u32)
+    return (error & 16) != 0 ? Access.Execute : (error & 2) != 0 ? Access.Write : Access.Read
+#else
+    local esr = *((machine + 8) as *u32)
+    local class_ = esr >> 26
+    if class_ == 0x20 || class_ == 0x21 { return Access.Execute }
+    if class_ == 0x24 || class_ == 0x25 { return (esr & 0x40) != 0 ? Access.Write : Access.Read }
+    return Access.Unknown
+#endif
+}

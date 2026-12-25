@@ -1,0 +1,55 @@
+// Writing text where nothing may be allocated or locked: a signal handler, a kernel that is about to stop.
+
+@repr(c) struct Parts { ptr: *u8, len: usize }
+
+/// A view of the `n` bytes at `p`.
+export fn fromParts(p: *u8, n: usize) -> str {
+    local parts = Parts { ptr: p, len: n }
+    return *(&parts as *str)
+}
+
+/// Takes the pieces of a report: `sink(bytes, count)`.
+export type Sink = fn(*u8, usize)
+
+/// Collects text on the stack and gives it to `sink` in pieces, so that a report is a few writes and not hundreds.
+export struct Writer {
+    sink: Sink
+    used: usize
+    buffer: [u8; 256]
+}
+
+export fn putByte(w: *Writer, b: u8) {
+    if w.used == 256 { flush(w) }
+    w.buffer[w.used] = b
+    w.used += 1
+}
+
+export fn put(w: *Writer, s: str) {
+    for b in s { putByte(w, b) }
+}
+
+/// Text of the program (a panic message): control characters become `?`, since the report may go to a terminal.
+export fn putPlain(w: *Writer, s: str) {
+    for b in s { putByte(w, (b < 32 && b != b'\n' && b != b'\t') || b == 127 ? b'?' : b) }
+}
+
+export fn putNumber(w: *Writer, n: usize) {
+    if n >= 10 { putNumber(w, n / 10) }
+    putByte(w, b'0' + (n % 10) as u8)
+}
+
+/// `n` as `0x` and at least `digits` hexadecimal digits.
+export fn putHex(w: *Writer, n: usize, digits: usize) {
+    put(w, "0x")
+    local i: usize = sizeOf(usize) * 2
+    while i > 0 {
+        i -= 1
+        local digit = ((n >> (i * 4)) & 15) as u8
+        if (n >> (i * 4)) != 0 || i < digits { putByte(w, digit < 10 ? b'0' + digit : b'a' + digit - 10) }
+    }
+}
+
+export fn flush(w: *Writer) {
+    if w.used > 0 { w.sink(&w.buffer[0], w.used) }
+    w.used = 0
+}
